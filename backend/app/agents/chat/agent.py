@@ -1,0 +1,81 @@
+"""Tool-calling doc-chat agent (model-agnostic: drives tools via chat_json,
+so it works even on deployments without native function-calling)."""
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from app.agents.chat import tools as T
+from app.core.logging import get_logger
+from app.llm.adapters import chat_json, llm_available
+
+log = get_logger(__name__)
+
+
+def _specs_text() -> str:
+    return "\n".join(
+        f"- {s['name']}({', '.join(s['args'])}): {s['desc']}" for s in T.TOOL_SPECS
+    )
+
+
+_SYSTEM = (
+    "You are DocuMorph's document assistant. You help users understand documents, "
+    "explain changes between versions, report formatting/styling details, and produce "
+    "styling/structure artifacts by calling tools.\n\n"
+    "Available tools:\n{tools}\n\n"
+    'Respond with ONE JSON object, either:\n'
+    '  {{"action":"tool","tool":"<name>","args":{{...}}}}\n'
+    "or, when you can answer:\n"
+    '  {{"action":"final","answer":"<concise answer>"}}\n'
+    "When a tool needs a 'uri' and the user is discussing the subject document, use "
+    "the subject document uri. Prefer calling a tool over guessing."
+)
+
+
+def run_chat_agent(
+    message: str,
+    *,
+    subject_uri: str | None = None,
+    history: list[dict] | None = None,
+    max_steps: int = 4,
+) -> dict[str, Any]:
+    steps: list[dict] = []
+    if not llm_available():
+        return {"answer": "The chat LLM is not configured.", "steps": steps}
+
+    system = _SYSTEM.format(tools=_specs_text())
+    convo = f"User message: {message}\n"
+    if subject_uri:
+        convo += f"Subject document uri: {subject_uri}\n"
+    if history:
+        convo += "Recent history:\n" + json.dumps(history[-4:], default=str)[:1500] + "\n"
+
+    for _ in range(max_steps):
+        decision = chat_json(system, convo, temperature=0.1) or {}
+        if decision.get("action") == "final" or "answer" in decision and "action" not in decision:
+            return {"answer": decision.get("answer", ""), "steps": steps}
+        if decision.get("action") == "tool":
+            name = decision.get("tool", "")
+            args = decision.get("args") or {}
+            if subject_uri and "uri" in T.TOOL_ARGS.get(name, []) and "uri" not in args:
+                args["uri"] = subject_uri
+            fn = T.TOOLS.get(name)
+            if fn is None:
+                convo += f"\n[no such tool: {name}]\n"
+                continue
+            try:
+                result = fn(**args)
+            except Exception as e:  # noqa: BLE001
+                result = {"error": str(e)}
+            steps.append({"tool": name, "args": args, "result": result})
+            convo += f"\nTool {name} result: {json.dumps(result, default=str)[:2000]}\n"
+            continue
+        # Unrecognized shape → treat as final.
+        return {"answer": decision.get("answer") or "(no answer)", "steps": steps}
+
+    final = chat_json(
+        system,
+        convo + '\nNow respond with {"action":"final","answer":...}.',
+        temperature=0.1,
+    ) or {}
+    return {"answer": final.get("answer", "(no answer)"), "steps": steps}

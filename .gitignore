@@ -115,3 +115,13 @@ yarn-error.log*
 *.tmp
 .~lock.*
 Thumbs.db
+
+.venv_mac/
+
+# Backend: track source; ignore only local dev artifacts
+backend/.venv/
+backend/.venv_mac/
+backend/data/uploads/
+backend/dev.db 
+
+tests/ 

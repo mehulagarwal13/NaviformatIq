@@ -164,6 +164,19 @@ def _fingerprint_para_style(ps: ParagraphStyle) -> str:
     return "|".join(parts) if parts else "__default__"
 
 
+def _count_words(elements: list) -> int:
+    """Count words across body text + table cells for a page-count estimate."""
+    total = 0
+    for el in elements:
+        for run in el.content or []:
+            total += len((run.text or "").split())
+        for row in el.rows or []:
+            for cell in row.cells:
+                for run in cell.content or []:
+                    total += len((run.text or "").split())
+    return total
+
+
 # ---------------------------------------------------------------------------
 # Extractor class
 # ---------------------------------------------------------------------------
@@ -217,10 +230,14 @@ class WordExtractor:
 
         # ---- Metadata ----
         core = doc.core_properties
+        word_count = _count_words(elements)
         metadata = DocumentMetadata(
             source_file=source_name,
             source_type="docx",
             extracted_at=datetime.now(timezone.utc).isoformat(),
+            # .docx carries no rendered page count; estimate from body length
+            # (~350 words/page) so downstream consumers have a sane figure.
+            page_count=max(1, word_count // 350) if word_count else None,
             author=core.author if core.author else None,
             title=core.title if core.title else None,
         )
@@ -360,6 +377,11 @@ class WordExtractor:
                 return level
             except ValueError:
                 pass
+
+        # The "Title" style (e.g. add_heading(level=0)) is the document's top
+        # heading — treat it as level 1 so it lands in the outline / slots.
+        if style_name.strip().lower() == "title":
+            return 1
 
         # Check outline level from XML directly (paragraph_format doesn't expose it)
         pPr = para._element.find(qn("w:pPr"))

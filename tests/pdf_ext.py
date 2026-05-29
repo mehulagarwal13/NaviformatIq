@@ -82,6 +82,144 @@ _NUMBERED_PATTERNS = re.compile(
 
 
 # ---------------------------------------------------------------------------
+# Multi-signal heading detection
+# ---------------------------------------------------------------------------
+# PDF is a layout format with no semantic heading markup, so we layer several
+# independent signals and combine them into a confidence score. A block is a
+# heading when its score crosses the threshold (or the legacy font-size rule
+# fires) and it is short enough to plausibly be a heading. Signal weights and
+# the threshold are tunable constants.
+
+W_TOC = 0.80          # block text matches a PDF outline (bookmark) entry
+W_FONT_SIZE = 0.40    # dominant font is meaningfully larger than body text
+W_BOLD_SHORT = 0.25   # mostly-bold and short (same-size bold L3 headings)
+W_NUMBERING = 0.30    # "1.", "1.1", "3.2.1", "A.1" prefix on a short line
+W_UPPERCASE = 0.15    # short ALL-CAPS line
+
+HEADING_CONFIDENCE_THRESHOLD = 0.55
+MAX_HEADING_CHARS = 180
+MAX_HEADING_WORDS = 24
+
+# A line that is *only* a numbering prefix ("1.2.3") with no title — an orphan
+# numbering artefact, never a heading.
+_BARE_NUMBER_RE = re.compile(r"^\s*\d+(\.\d+)*\.?\s*$")
+# Leading "3.2.1" / "A.1" numeric/letter prefix followed by real title text.
+_NUMBER_PREFIX_RE = re.compile(r"^\s*((?:\d+|[A-Z])(?:\.[\dA-Za-z]+)*)\.?\s+\S")
+# Undo soft hyphenation introduced by hard line breaks: "compli- ance" → "compliance".
+_HYPHEN_LINEBREAK_RE = re.compile(r"(\w+)-\s+(\w+)")
+
+
+def _dehyphenate(text: str) -> str:
+    """Repair words split by a hyphen across a line break."""
+    return _HYPHEN_LINEBREAK_RE.sub(r"\1\2", text)
+
+
+def _norm_title(text: str) -> str:
+    return re.sub(r"\s+", " ", text.strip().lower())
+
+
+def _numbering_depth(text: str) -> int:
+    """Return the dotted-segment depth of a leading number ("3.2.1" → 3)."""
+    m = _NUMBER_PREFIX_RE.match(text)
+    if not m:
+        return 0
+    return m.group(1).count(".") + 1
+
+
+def _is_uppercase_like(text: str) -> bool:
+    letters = [ch for ch in text if ch.isalpha()]
+    if not letters:
+        return False
+    upper = sum(1 for ch in letters if ch.isupper())
+    return upper / len(letters) >= 0.85 and len(text.split()) <= 12
+
+
+def _level_from_ratio(ratio: float) -> int:
+    if ratio >= 1.8:
+        return 1
+    if ratio >= 1.4:
+        return 2
+    if ratio >= 1.2:
+        return 3
+    return 4
+
+
+def _looks_like_header_row(row: list[str]) -> bool:
+    """A header row is fully populated and mostly Title-case / short cells."""
+    cells = [(c or "").strip() for c in row]
+    if not cells or any(not c for c in cells):
+        return False
+    if any(len(c) > 60 for c in cells):
+        return False
+    title_like = sum(1 for c in cells if c[0].isupper() or c.isupper())
+    return title_like >= max(1, len(cells) // 2)
+
+
+def _score_heading(
+    text: str,
+    max_size: float,
+    is_bold: bool,
+    page_number: int,
+    body_size: float,
+    heading_thresholds: dict,
+    toc_index: dict,
+) -> tuple[float, int]:
+    """Combine heading signals into ``(confidence, level_hint)``.
+
+    ``level_hint`` is 0 when no signal had an opinion on the level.
+    """
+    score = 0.0
+    level_hint = 0
+    t = text.strip()
+    if not t:
+        return 0.0, 0
+
+    # 1. PDF outline (TOC) alignment — the strongest signal we have.
+    norm = _norm_title(t)
+    toc_level = toc_index.get((page_number, norm))
+    if toc_level is None and toc_index:
+        for (p, title), lvl in toc_index.items():
+            if p == page_number and (title.startswith(norm) or norm.startswith(title)):
+                toc_level = lvl
+                break
+    if toc_level is not None:
+        score += W_TOC
+        level_hint = toc_level
+
+    # 2. Font size relative to the body text.
+    if max_size in heading_thresholds:
+        score += W_FONT_SIZE
+        if not level_hint:
+            level_hint = heading_thresholds[max_size]
+    elif body_size and max_size >= body_size * 1.15:
+        bump = W_FONT_SIZE + (0.10 if max_size >= body_size * 1.6 else 0.0)
+        score += bump
+        if not level_hint:
+            level_hint = _level_from_ratio(max_size / body_size)
+
+    # 3. Bold + short.
+    if is_bold and len(t) <= 120:
+        score += W_BOLD_SHORT
+        if not level_hint:
+            level_hint = 3
+
+    # 4. Numbering depth.
+    depth = _numbering_depth(t)
+    if depth:
+        score += W_NUMBERING
+        if not level_hint or depth < level_hint:
+            level_hint = depth
+
+    # 5. Uppercase-y short line.
+    if _is_uppercase_like(t):
+        score += W_UPPERCASE
+        if not level_hint:
+            level_hint = 1
+
+    return score, level_hint
+
+
+# ---------------------------------------------------------------------------
 # Text block with font info
 # ---------------------------------------------------------------------------
 
@@ -155,7 +293,8 @@ class _TextBlock:
 
     @property
     def text(self) -> str:
-        return " ".join(line.text.strip() for line in self.lines if line.text.strip())
+        joined = " ".join(line.text.strip() for line in self.lines if line.text.strip())
+        return _dehyphenate(joined)
 
     @property
     def max_font_size(self) -> float:
@@ -222,6 +361,9 @@ class PDFExtractor:
         # ---- Analyze font sizes for heading detection ----
         font_stats = self._analyze_fonts(fitz_doc)
 
+        # ---- PDF outline (bookmarks) → strongest heading signal ----
+        toc_index = self._build_toc_index(fitz_doc)
+
         # ---- Extract text blocks per page ----
         all_elements: list[ContentElement] = []
 
@@ -239,7 +381,7 @@ class PDFExtractor:
             image_elements = self._extract_images(fitz_page, page_num)
 
             # 4) Convert text blocks to ContentElements
-            text_elements = self._blocks_to_elements(text_blocks, font_stats)
+            text_elements = self._blocks_to_elements(text_blocks, font_stats, toc_index)
 
             # 5) Merge all elements in reading order (by y-position)
             page_elements = self._merge_in_reading_order(
@@ -360,6 +502,28 @@ class PDFExtractor:
             "heading_thresholds": heading_thresholds,
         }
 
+    def _build_toc_index(self, doc: fitz.Document) -> dict[tuple[int, str], int]:
+        """Index the PDF outline as ``{(page_1indexed, normalized_title): level}``.
+
+        ``get_toc`` returns ``[level, title, page]`` rows with 1-indexed pages;
+        we keep that convention and reconcile against 0-indexed block pages at
+        match time. Returns an empty dict when the PDF carries no bookmarks.
+        """
+        idx: dict[tuple[int, str], int] = {}
+        try:
+            entries = doc.get_toc(simple=True) or []
+        except Exception:
+            return idx
+        for entry in entries:
+            try:
+                level, title, page = int(entry[0]), str(entry[1] or ""), int(entry[2])
+            except (IndexError, TypeError, ValueError):
+                continue
+            norm = _norm_title(title)
+            if norm and page:
+                idx[(page, norm)] = level
+        return idx
+
     # ------------------------------------------------------------------
     # Text extraction
     # ------------------------------------------------------------------
@@ -393,8 +557,11 @@ class PDFExtractor:
                     font_name = span_data.get("font", "")
                     font_size = round(span_data.get("size", 12.0), 2)
                     flags = span_data.get("flags", 0)
-                    is_bold = bool(flags & 2**4)  # bit 4 = bold
-                    is_italic = bool(flags & 2**1)  # bit 1 = italic
+                    # Flag bits are unreliable for many PDFs (and base-14 bold
+                    # fonts), so fall back to the font-name encoding too.
+                    fl = font_name.lower()
+                    is_bold = bool(flags & 2**4) or "bold" in fl or "black" in fl  # bit 4 = bold
+                    is_italic = bool(flags & 2**1) or "italic" in fl or "oblique" in fl  # bit 1 = italic
 
                     # Color
                     color_int = span_data.get("color", 0)
@@ -547,6 +714,11 @@ class PDFExtractor:
             table_style_key = f"table_{len(self._table_styles)}"
             self._table_styles[table_style_key] = TableStyle()
 
+            # Only tag the first row as a header when it actually looks like
+            # one (fully populated, short, Title-case) — many PDF tables have
+            # no header row at all.
+            has_header = _looks_like_header_row(extracted[0]) if extracted else False
+
             rows: list[TableRow] = []
             for row_idx, row_data in enumerate(extracted):
                 cells: list[TableCell] = []
@@ -559,7 +731,7 @@ class PDFExtractor:
                             content=[TextRun(text=text, style_ref=style_ref)] if text else [],
                         )
                     )
-                rows.append(TableRow(cells=cells, is_header=(row_idx == 0)))
+                rows.append(TableRow(cells=cells, is_header=(row_idx == 0 and has_header)))
 
             elements.append(ContentElement(
                 type=ElementType.TABLE,
@@ -621,11 +793,13 @@ class PDFExtractor:
         self,
         blocks: list[_TextBlock],
         font_stats: dict,
+        toc_index: Optional[dict] = None,
     ) -> list[ContentElement]:
         """Convert text blocks to ContentElements, detecting headings and lists."""
         elements: list[ContentElement] = []
         body_size = font_stats["body_size"]
         heading_thresholds = font_stats["heading_thresholds"]
+        toc_index = toc_index or {}
 
         for block in blocks:
             text = block.text.strip()
@@ -635,20 +809,36 @@ class PDFExtractor:
             max_size = block.max_font_size
             is_bold = block.dominant_bold
 
-            # ---- Detect heading ----
-            heading_level = None
+            # ---- Detect heading (multi-signal) ----
+            # Legacy font-size rule, kept as a sufficient condition so we never
+            # drop a heading the size-only heuristic used to catch.
+            legacy_level = None
             if max_size in heading_thresholds:
-                heading_level = heading_thresholds[max_size]
+                legacy_level = heading_thresholds[max_size]
+            elif max_size > body_size * 2.0 and is_bold:
+                legacy_level = 1
+            elif max_size > body_size * 1.6 and is_bold:
+                legacy_level = 2
             elif max_size > body_size * 1.3 and is_bold:
-                # Heuristic: large + bold = heading
-                if max_size > body_size * 2.0:
-                    heading_level = 1
-                elif max_size > body_size * 1.6:
-                    heading_level = 2
-                elif max_size > body_size * 1.3:
-                    heading_level = 3
+                legacy_level = 3
             elif max_size > body_size * 1.2 and is_bold and len(text) < 100:
-                heading_level = 4
+                legacy_level = 4
+
+            # Additional signals (PDF outline, numbering, uppercase, bold-short)
+            # catch headings the size rule misses — including same-size sections.
+            score, level_hint = _score_heading(
+                text, max_size, is_bold, block.page_num + 1,
+                body_size, heading_thresholds, toc_index,
+            )
+
+            heading_level = None
+            short_enough = (
+                len(text) <= MAX_HEADING_CHARS
+                and len(text.split()) <= MAX_HEADING_WORDS
+                and not _BARE_NUMBER_RE.match(text)
+            )
+            if short_enough and (legacy_level is not None or score >= HEADING_CONFIDENCE_THRESHOLD):
+                heading_level = max(1, min(level_hint or legacy_level or 1, 9))
 
             # ---- Detect list ----
             list_type = None
@@ -913,7 +1103,7 @@ def structure_pdf_draft(
     for el in content.elements:
         if el.type == ElementType.HEADING:
             _flush()
-            heading_text = " ".join((r.text or "") for r in (el.content or []))
+            heading_text = _dehyphenate(" ".join((r.text or "") for r in (el.content or [])))
             current = DraftSection(
                 index=len(sections),
                 heading=heading_text.strip(),
@@ -921,11 +1111,11 @@ def structure_pdf_draft(
                 text="",
             )
         elif el.type == ElementType.PARAGRAPH:
-            text = " ".join((r.text or "") for r in (el.content or []))
+            text = _dehyphenate(" ".join((r.text or "") for r in (el.content or [])))
             if text:
                 current.text = (current.text + "\n" + text).strip() if current.text else text
         elif el.type == ElementType.LIST_ITEM:
-            text = " ".join((r.text or "") for r in (el.content or []))
+            text = _dehyphenate(" ".join((r.text or "") for r in (el.content or [])))
             if text:
                 current.text = (current.text + "\n• " + text).strip() if current.text else f"• {text}"
         elif el.type == ElementType.TABLE and el.rows:

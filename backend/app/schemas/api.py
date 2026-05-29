@@ -1,0 +1,203 @@
+"""Pydantic request/response models for the HTTP API."""
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+from typing import Optional
+
+from pydantic import BaseModel, ConfigDict, Field
+
+_ORM = ConfigDict(from_attributes=True)
+
+
+# ── projects ───────────────────────────────────────────────────────────────
+class ProjectCreate(BaseModel):
+    name: str
+    flow_hint: Optional[str] = None
+    meta: dict = Field(default_factory=dict)
+
+
+class ProjectUpdate(BaseModel):
+    name: Optional[str] = None
+    status: Optional[str] = None
+    current_step: Optional[str] = None
+    completion: Optional[dict] = None
+
+
+class ProjectRead(BaseModel):
+    model_config = _ORM
+    id: uuid.UUID
+    name: str
+    status: str
+    flow_hint: Optional[str] = None
+    meta: dict = Field(default_factory=dict)
+    current_step: Optional[str] = None
+    completion: dict = Field(default_factory=dict)
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+
+class DocumentRead(BaseModel):
+    model_config = _ORM
+    id: uuid.UUID
+    kind: str
+    display_name: str
+    current_version: int
+
+
+class VersionRead(BaseModel):
+    model_config = _ORM
+    id: uuid.UUID
+    version: int
+    artifact_id: Optional[uuid.UUID] = None
+    created_by_run_id: Optional[uuid.UUID] = None
+    created_at: Optional[datetime] = None
+
+
+class ArtifactRead(BaseModel):
+    model_config = _ORM
+    id: uuid.UUID
+    uri: str
+    kind: str
+    filename: str
+    mime: Optional[str] = None
+    size_bytes: int = 0
+
+
+class RunRead(BaseModel):
+    model_config = _ORM
+    id: uuid.UUID
+    flow: str
+    mode: Optional[str] = None
+    status: str
+    domain_id: Optional[str] = None
+    created_at: Optional[datetime] = None
+    finished_at: Optional[datetime] = None
+
+
+class ProjectDetail(ProjectRead):
+    documents: list[DocumentRead] = Field(default_factory=list)
+    runs: list[RunRead] = Field(default_factory=list)
+
+
+class UploadRead(BaseModel):
+    document_id: uuid.UUID
+    version: int
+    artifact_id: uuid.UUID
+    uri: str
+    filename: str
+
+
+# ── flows ──────────────────────────────────────────────────────────────────
+class RegenerateRequest(BaseModel):
+    draft_artifact_id: Optional[uuid.UUID] = None
+    draft_document_id: Optional[uuid.UUID] = None
+    template_artifact_id: Optional[uuid.UUID] = None
+    template_document_id: Optional[uuid.UUID] = None
+    user_suggestions: Optional[str] = None
+    domain_id: Optional[str] = None
+    output_format: str = "docx"
+
+
+class StyleRequest(BaseModel):
+    content_artifact_id: Optional[uuid.UUID] = None
+    content_document_id: Optional[uuid.UUID] = None
+    style_artifact_id: Optional[uuid.UUID] = None
+    style_document_id: Optional[uuid.UUID] = None
+    normalize_fonts: bool = True
+    promote_headings: bool = True
+    output_format: str = "docx"
+
+
+class ComplianceRequest(BaseModel):
+    draft_artifact_id: Optional[uuid.UUID] = None
+    draft_document_id: Optional[uuid.UUID] = None
+    template_artifact_id: Optional[uuid.UUID] = None
+    template_document_id: Optional[uuid.UUID] = None
+    domain_id: str = "pharma"
+    mode: str = "apply"          # apply | check
+    output_format: str = "docx"
+
+
+class RunStarted(BaseModel):
+    run_id: uuid.UUID
+    status: str
+
+
+class RunDetail(BaseModel):
+    id: uuid.UUID
+    flow: str
+    mode: Optional[str] = None
+    status: str
+    domain_id: Optional[str] = None
+    diff: list[dict] = Field(default_factory=list)
+    flags: list[dict] = Field(default_factory=list)
+    coverage: Optional[dict] = None
+    compliance_score: Optional[float] = None
+    traces: list[dict] = Field(default_factory=list)
+    rendered_docx_uri: Optional[str] = None
+    rendered_pdf_uri: Optional[str] = None
+    warnings: list[str] = Field(default_factory=list)
+    error: Optional[str] = None
+    artifacts: list[ArtifactRead] = Field(default_factory=list)
+
+
+class ReviewDecisionItem(BaseModel):
+    slot_id: str
+    accepted: Optional[bool] = None
+    reviewer_edit: Optional[str] = None
+    proposed: Optional[str] = None
+
+
+class ResumeRequest(BaseModel):
+    decisions: list[ReviewDecisionItem] = Field(default_factory=list)
+
+
+# ── chat ───────────────────────────────────────────────────────────────────
+class ChatSessionCreate(BaseModel):
+    project_id: Optional[uuid.UUID] = None
+    title: str = "Chat"
+    subject_document_id: Optional[uuid.UUID] = None
+
+
+class ChatSessionRead(BaseModel):
+    model_config = _ORM
+    id: uuid.UUID
+    project_id: Optional[uuid.UUID] = None
+    title: str
+    subject_document_id: Optional[uuid.UUID] = None
+
+
+class ChatMessageCreate(BaseModel):
+    message: str
+    subject_document_id: Optional[uuid.UUID] = None
+    subject_artifact_id: Optional[uuid.UUID] = None
+
+
+class ChatMessageRead(BaseModel):
+    model_config = _ORM
+    id: uuid.UUID
+    role: str
+    content: str
+    tool_name: Optional[str] = None
+    tool_result_ref: Optional[dict] = None
+    created_at: Optional[datetime] = None
+
+
+class ChatTurnResponse(BaseModel):
+    answer: str
+    steps: list[dict] = Field(default_factory=list)
+
+
+# ── domains ────────────────────────────────────────────────────────────────
+class DomainRead(BaseModel):
+    slug: str
+    name: str
+    has_corpus: bool = False
+    qdrant_collection: Optional[str] = None
+
+
+class IndexResult(BaseModel):
+    slug: str
+    indexed_chunks: int
+    embeddings_available: bool

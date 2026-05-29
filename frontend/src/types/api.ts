@@ -1,0 +1,327 @@
+/**
+ * Backend API types.
+ *
+ * These mirror the Pydantic models the FastAPI backend returns
+ * (app/schemas/api.py and app/schemas/document_model.py). They are the
+ * single source of truth for request/response shapes used by `lib/api.ts`.
+ */
+
+/* ── projects ──────────────────────────────────────────────────────────── */
+
+export type ProjectStatus = string; // "active" | "archived" | ...
+
+export interface ProjectRead {
+  id: string;
+  name: string;
+  status: ProjectStatus;
+  flow_hint?: string | null;
+  meta: Record<string, unknown>;
+  current_step?: string | null;
+  completion?: Record<string, boolean>;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface DocumentRead {
+  id: string;
+  kind: string; // "source" | "template" | "style" | "output"
+  display_name: string;
+  current_version: number;
+}
+
+export interface RunRead {
+  id: string;
+  flow: FlowName;
+  mode?: string | null;
+  status: RunStatus;
+  domain_id?: string | null;
+  created_at?: string | null;
+  finished_at?: string | null;
+}
+
+export interface ProjectDetail extends ProjectRead {
+  documents: DocumentRead[];
+  runs: RunRead[];
+}
+
+export interface VersionRead {
+  id: string;
+  version: number;
+  artifact_id?: string | null;
+  created_by_run_id?: string | null;
+  created_at?: string | null;
+}
+
+/* ── uploads / artifacts ───────────────────────────────────────────────── */
+
+export interface UploadRead {
+  document_id: string;
+  version: number;
+  artifact_id: string;
+  uri: string;
+  filename: string;
+}
+
+export interface ArtifactRead {
+  id: string;
+  uri: string;
+  kind: string;
+  filename: string;
+  mime?: string | null;
+  size_bytes: number;
+}
+
+/* ── flows / runs ──────────────────────────────────────────────────────── */
+
+export type FlowName = "regenerate" | "style" | "compliance";
+
+export type RunStatus =
+  | "pending"
+  | "running"
+  | "hitl"
+  | "done"
+  | "error"
+  | "cancelled";
+
+export interface RunStarted {
+  run_id: string;
+  status: RunStatus;
+}
+
+/** A single section-level change proposed by the generator (run.diff). */
+export interface ReviewDiff {
+  slot_id: string;
+  title: string;
+  original: string;
+  proposed: string;
+  sources: string[];
+  accepted?: boolean | null;
+  reviewer_edit?: string | null;
+}
+
+/** A compliance issue surfaced against the domain rules (run.flags). */
+export interface ComplianceFlag {
+  slot_id: string;
+  kind: string; // "missing" | "format" | "length" | "guidance"
+  note: string;
+}
+
+export interface CoverageReport {
+  missing?: string[];
+  filled?: string[];
+  required_total?: number;
+  [key: string]: unknown;
+}
+
+export interface RunTrace {
+  agent: string;
+  ts?: string;
+  summary?: Record<string, unknown>;
+}
+
+export interface RunDetail {
+  id: string;
+  flow: FlowName;
+  mode?: string | null;
+  status: RunStatus;
+  domain_id?: string | null;
+  diff: ReviewDiff[];
+  flags: ComplianceFlag[];
+  coverage?: CoverageReport | null;
+  compliance_score?: number | null;
+  traces: RunTrace[];
+  rendered_docx_uri?: string | null;
+  rendered_pdf_uri?: string | null;
+  warnings: string[];
+  error?: string | null;
+  artifacts: ArtifactRead[];
+}
+
+/** Reviewer decision sent back to resume a paused (HITL) run. */
+export interface ReviewDecisionItem {
+  slot_id: string;
+  accepted?: boolean | null;
+  reviewer_edit?: string | null;
+  proposed?: string | null;
+}
+
+/** A single SSE event emitted while a run streams. */
+export interface RunEvent {
+  agent: string;
+  status?: RunStatus | string;
+  message?: string;
+  payload?: {
+    diff?: ReviewDiff[] | null;
+    flags?: ComplianceFlag[] | null;
+    coverage?: CoverageReport | null;
+    rendered_docx_uri?: string | null;
+    rendered_pdf_uri?: string | null;
+    [key: string]: unknown;
+  };
+}
+
+/* ── start-flow request bodies ─────────────────────────────────────────── */
+
+export interface RegenerateRequest {
+  draft_document_id?: string;
+  draft_artifact_id?: string;
+  template_document_id?: string;
+  template_artifact_id?: string;
+  user_suggestions?: string | null;
+  domain_id?: string | null;
+  output_format?: string;
+}
+
+export interface StyleRequest {
+  content_document_id?: string;
+  content_artifact_id?: string;
+  style_document_id?: string;
+  style_artifact_id?: string;
+  normalize_fonts?: boolean;
+  promote_headings?: boolean;
+  output_format?: string;
+}
+
+export interface ComplianceRequest {
+  draft_document_id?: string;
+  draft_artifact_id?: string;
+  template_document_id?: string;
+  template_artifact_id?: string;
+  domain_id?: string;
+  mode?: "apply" | "check";
+  output_format?: string;
+}
+
+/* ── chat ──────────────────────────────────────────────────────────────── */
+
+export interface ChatSessionRead {
+  id: string;
+  project_id?: string | null;
+  title: string;
+  subject_document_id?: string | null;
+}
+
+export interface ChatMessageRead {
+  id: string;
+  role: "user" | "assistant" | "system" | string;
+  content: string;
+  tool_name?: string | null;
+  tool_result_ref?: Record<string, unknown> | null;
+  created_at?: string | null;
+}
+
+export interface ChatTurnResponse {
+  answer: string;
+  steps: Array<Record<string, unknown>>;
+}
+
+/* ── domains ───────────────────────────────────────────────────────────── */
+
+export interface DomainRead {
+  slug: string;
+  name: string;
+  has_corpus: boolean;
+  qdrant_collection?: string | null;
+}
+
+/* ── document content / styling (extraction output) ────────────────────── */
+
+export type ElementType =
+  | "heading"
+  | "paragraph"
+  | "image"
+  | "table"
+  | "list_item"
+  | "page_break"
+  | "section_break"
+  | "hyperlink"
+  | "header"
+  | "footer";
+
+export interface RunStyle {
+  font_name?: string | null;
+  font_size_pt?: number | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  underline?: string | null;
+  color_hex?: string | null;
+  all_caps?: boolean | null;
+  small_caps?: boolean | null;
+  [key: string]: unknown;
+}
+
+export interface TextRun {
+  text: string;
+  style_ref?: string | null;
+  inline_style?: RunStyle | null;
+  hyperlink_url?: string | null;
+}
+
+export interface ParagraphStyle {
+  alignment?: "left" | "center" | "right" | "justify" | null;
+  space_before_pt?: number | null;
+  space_after_pt?: number | null;
+  line_spacing?: number | null;
+  outline_level?: number | null;
+  [key: string]: unknown;
+}
+
+export interface TableCell {
+  content: TextRun[];
+  style_ref?: string | null;
+}
+
+export interface TableRow {
+  cells: TableCell[];
+  is_header: boolean;
+}
+
+export interface ContentElement {
+  type: ElementType;
+  level?: number | null;
+  content?: TextRun[] | null;
+  style_ref?: string | null;
+  inline_style?: ParagraphStyle | null;
+  rows?: TableRow[] | null;
+  list_type?: "bullet" | "numbered" | null;
+  list_level?: number | null;
+  alt_text?: string | null;
+  url?: string | null;
+}
+
+export interface DocumentMetadata {
+  source_file?: string | null;
+  source_type?: string | null; // "docx" | "pdf"
+  extracted_at?: string | null;
+  page_count?: number | null;
+  author?: string | null;
+  title?: string | null;
+}
+
+export interface DocumentContent {
+  metadata: DocumentMetadata;
+  elements: ContentElement[];
+}
+
+export interface PageMargins {
+  top_inches: number;
+  bottom_inches: number;
+  left_inches: number;
+  right_inches: number;
+}
+
+export interface PageStyle {
+  width_inches: number;
+  height_inches: number;
+  orientation: "portrait" | "landscape";
+  margins: PageMargins;
+}
+
+export interface DocumentStyling {
+  metadata: { source_file?: string | null; created_at?: string | null };
+  page_style: PageStyle;
+  paragraph_styles: Record<string, ParagraphStyle>;
+  run_styles: Record<string, RunStyle>;
+  table_styles: Record<string, unknown>;
+  cell_styles: Record<string, unknown>;
+}

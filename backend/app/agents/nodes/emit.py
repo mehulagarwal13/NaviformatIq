@@ -1,0 +1,126 @@
+"""Output nodes: docx_writer (Flow 1/3) and style_apply (Flow 2)."""
+from __future__ import annotations
+
+import base64
+from typing import Any
+
+from app.agents.nodes.common import DOCX_MIME, PDF_MIME, filename_from_uri, load_bytes
+from app.core.concurrency import run_office, run_sync
+from app.core.logging import get_logger
+from app.storage import get_storage
+
+log = get_logger(__name__)
+
+
+def _apply_hitl(rewritten: dict[str, str], feedback: list[dict] | None) -> dict[str, str]:
+    if not feedback:
+        return rewritten
+    out = dict(rewritten)
+    for d in feedback:
+        sid = d.get("slot_id")
+        if not sid:
+            continue
+        if d.get("accepted") is False:
+            out[sid] = ""
+        elif d.get("reviewer_edit") is not None:
+            out[sid] = d["reviewer_edit"]
+        elif d.get("proposed") is not None:
+            out[sid] = d["proposed"]
+    return out
+
+
+async def docx_writer_node(state: dict[str, Any]) -> dict[str, Any]:
+    from app.schemas.document_model import TemplateFingerprint
+    from app.services.formatting.template_emitter import render_template
+
+    fp = TemplateFingerprint(**state["fingerprint"])
+    tpl_uri = state.get("template_file_uri")
+    if tpl_uri:
+        tpl_bytes = await run_sync(load_bytes, tpl_uri)
+        fp.template_b64 = base64.b64encode(tpl_bytes).decode("ascii")
+
+    rewritten = _apply_hitl(dict(state.get("rewritten") or {}), state.get("hitl_feedback"))
+    warnings = list(state.get("warnings") or [])
+
+    docx_bytes = await run_sync(render_template, fp, rewritten, {})
+
+    out_format = state.get("output_format", "docx")
+    pdf_bytes = None
+    try:
+        from app.services.office.office_pipeline import available, convert
+
+        if await run_sync(available):
+            docx_bytes = await run_office(convert, docx_bytes, "docx")
+            if out_format in ("pdf", "pdfa"):
+                pdf_bytes = await run_office(convert, docx_bytes, out_format)
+        else:
+            warnings.append("LibreOffice not found — TOC/page fields not refreshed.")
+    except Exception as e:  # noqa: BLE001
+        warnings.append(f"LibreOffice pass failed: {e}")
+
+    storage = get_storage()
+    pid = state.get("project_id", "unknown")
+    key = storage.make_key(project_id=pid, kind="rendered", filename="output.docx")
+    obj = await run_sync(storage.put, docx_bytes, key=key, content_type=DOCX_MIME)
+    updates: dict[str, Any] = {
+        "rendered_docx_uri": obj.uri,
+        "warnings": warnings,
+        "status": "done",
+        "current_agent": "docx_writer",
+    }
+    if pdf_bytes:
+        pkey = storage.make_key(project_id=pid, kind="rendered", filename="output.pdf")
+        pobj = await run_sync(storage.put, pdf_bytes, key=pkey, content_type=PDF_MIME)
+        updates["rendered_pdf_uri"] = pobj.uri
+    return updates
+
+
+async def style_apply_node(state: dict[str, Any]) -> dict[str, Any]:
+    """Flow 2: apply a style source's look to a content target (or a styling JSON)."""
+    storage = get_storage()
+    pid = state.get("project_id", "unknown")
+    content_uri = state.get("draft_file_uri")
+    styling_json = state.get("content_styling_json")
+    warnings = list(state.get("warnings") or [])
+
+    if styling_json is not None and content_uri:
+        # Manual-edit path: apply an edited DocumentStyling to extracted content.
+        from app.schemas.document_model import DocumentStyling
+        from app.services.extraction.word_ext import extract_word_document
+        from app.services.formatting.formater_apply import apply_styling
+        import io
+
+        data = await run_sync(load_bytes, content_uri)
+        name = filename_from_uri(content_uri, "content.docx")
+
+        def _apply() -> bytes:
+            content, _ = extract_word_document(file_stream=io.BytesIO(data), filename=name)
+            styling = DocumentStyling(**styling_json)
+            return apply_styling(content, styling).getvalue()
+
+        result = await run_sync(_apply)
+    else:
+        # Donor-doc path: transfer style source -> content target.
+        from app.services.style.style_engine import transfer_style
+
+        style_uri = state.get("template_file_uri")
+        content_bytes = await run_sync(load_bytes, content_uri)
+        style_bytes = await run_sync(load_bytes, style_uri)
+        result = await run_sync(
+            transfer_style,
+            content_bytes,
+            filename_from_uri(content_uri, "content.docx"),
+            style_bytes,
+            filename_from_uri(style_uri, "style.docx"),
+            normalize_fonts=state.get("normalize_fonts", True),
+            promote_headings=state.get("promote_headings", True),
+        )
+
+    key = storage.make_key(project_id=pid, kind="rendered", filename="styled.docx")
+    obj = await run_sync(storage.put, result, key=key, content_type=DOCX_MIME)
+    return {
+        "rendered_docx_uri": obj.uri,
+        "warnings": warnings,
+        "status": "done",
+        "current_agent": "style_apply",
+    }

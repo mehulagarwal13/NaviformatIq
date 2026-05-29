@@ -1,0 +1,233 @@
+"""Flow runs: start (Flow 1/2/3), SSE stream, HITL resume, export, cancel."""
+from __future__ import annotations
+
+import json
+import uuid
+
+from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi.responses import StreamingResponse
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agents.runner import execute_run, resume_run
+from app.core.events import get_event_bus
+from app.core.exceptions import BadRequestError, NotFoundError
+from app.deps import get_db, resolve_artifact_uri
+from app.models.artifact import Artifact
+from app.models.project import Project
+from app.models.run import Run
+from app.schemas.api import (
+    ArtifactRead,
+    ComplianceRequest,
+    RegenerateRequest,
+    ResumeRequest,
+    RunDetail,
+    RunStarted,
+    StyleRequest,
+)
+
+router = APIRouter(prefix="/api/v1", tags=["Flows"])
+
+
+async def _new_run(db, project_id, flow, mode, domain_id, input_refs) -> Run:
+    if not await db.get(Project, project_id):
+        raise NotFoundError("project not found")
+    run = Run(
+        project_id=project_id, flow=flow, mode=mode, domain_id=domain_id,
+        status="pending", input_refs=input_refs, state={},
+    )
+    db.add(run)
+    await db.flush()
+    run.langgraph_thread_id = str(run.id)
+    # Commit now so the row is durable before we schedule the background task
+    # (FastAPI may run the task before the request-dependency teardown commit).
+    await db.commit()
+    return run
+
+
+@router.post("/projects/{project_id}/flows/regenerate", response_model=RunStarted)
+async def start_regenerate(
+    project_id: uuid.UUID,
+    body: RegenerateRequest,
+    background: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    draft_uri, _, draft_aid = await resolve_artifact_uri(
+        db, artifact_id=body.draft_artifact_id, document_id=body.draft_document_id
+    )
+    if body.template_artifact_id or body.template_document_id:
+        tpl_uri, _, _ = await resolve_artifact_uri(
+            db, artifact_id=body.template_artifact_id, document_id=body.template_document_id
+        )
+    else:
+        tpl_uri = draft_uri  # prior version is both structure donor and content
+    run = await _new_run(db, project_id, "regenerate", None, body.domain_id, {"draft": str(draft_aid)})
+    state = {
+        "run_id": str(run.id), "project_id": str(project_id), "flow": "regenerate",
+        "template_file_uri": tpl_uri, "draft_file_uri": draft_uri,
+        "domain_id": body.domain_id, "output_format": body.output_format,
+        "user_suggestions": body.user_suggestions,
+        "status": "pending", "warnings": [], "traces": [],
+    }
+    background.add_task(execute_run, str(run.id), "regenerate", state)
+    return RunStarted(run_id=run.id, status="pending")
+
+
+@router.post("/projects/{project_id}/flows/style", response_model=RunStarted)
+async def start_style(
+    project_id: uuid.UUID,
+    body: StyleRequest,
+    background: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    content_uri, _, content_aid = await resolve_artifact_uri(
+        db, artifact_id=body.content_artifact_id, document_id=body.content_document_id
+    )
+    style_uri, _, style_aid = await resolve_artifact_uri(
+        db, artifact_id=body.style_artifact_id, document_id=body.style_document_id
+    )
+    run = await _new_run(
+        db, project_id, "style", None, None, {"content": str(content_aid), "style": str(style_aid)}
+    )
+    state = {
+        "run_id": str(run.id), "project_id": str(project_id), "flow": "style",
+        "template_file_uri": style_uri,   # style source
+        "draft_file_uri": content_uri,    # content target
+        "normalize_fonts": body.normalize_fonts, "promote_headings": body.promote_headings,
+        "output_format": body.output_format, "status": "pending", "warnings": [], "traces": [],
+    }
+    background.add_task(execute_run, str(run.id), "style", state)
+    return RunStarted(run_id=run.id, status="pending")
+
+
+@router.post("/projects/{project_id}/flows/compliance", response_model=RunStarted)
+async def start_compliance(
+    project_id: uuid.UUID,
+    body: ComplianceRequest,
+    background: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    if body.mode not in ("apply", "check"):
+        raise BadRequestError("mode must be 'apply' or 'check'")
+    draft_uri, _, draft_aid = await resolve_artifact_uri(
+        db, artifact_id=body.draft_artifact_id, document_id=body.draft_document_id
+    )
+    if body.template_artifact_id or body.template_document_id:
+        tpl_uri, _, _ = await resolve_artifact_uri(
+            db, artifact_id=body.template_artifact_id, document_id=body.template_document_id
+        )
+    else:
+        tpl_uri = draft_uri
+    run = await _new_run(
+        db, project_id, "compliance", body.mode, body.domain_id, {"draft": str(draft_aid)}
+    )
+    state = {
+        "run_id": str(run.id), "project_id": str(project_id), "flow": "compliance",
+        "mode": body.mode, "template_file_uri": tpl_uri, "draft_file_uri": draft_uri,
+        "domain_id": body.domain_id, "output_format": body.output_format,
+        "status": "pending", "warnings": [], "traces": [],
+    }
+    background.add_task(execute_run, str(run.id), "compliance", state)
+    return RunStarted(run_id=run.id, status="pending")
+
+
+@router.get("/flows/{run_id}", response_model=RunDetail)
+async def get_run(run_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    run = await db.get(Run, run_id)
+    if not run:
+        raise NotFoundError("run not found")
+    st = run.state or {}
+    arts = (
+        await db.execute(select(Artifact).where(Artifact.run_id == run_id))
+    ).scalars().all()
+    return RunDetail(
+        id=run.id, flow=run.flow, mode=run.mode, status=run.status, domain_id=run.domain_id,
+        diff=st.get("diff") or [], flags=st.get("flags") or [], coverage=st.get("coverage"),
+        compliance_score=st.get("compliance_score"),
+        traces=st.get("traces") or [], rendered_docx_uri=st.get("rendered_docx_uri"),
+        rendered_pdf_uri=st.get("rendered_pdf_uri"), warnings=st.get("warnings") or [],
+        error=run.error, artifacts=[ArtifactRead.model_validate(a) for a in arts],
+    )
+
+
+def _sse(payload: dict) -> str:
+    return f"data: {json.dumps(payload, default=str)}\n\n"
+
+
+@router.get("/flows/{run_id}/stream")
+async def stream_run(run_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    run = await db.get(Run, run_id)
+    if not run:
+        raise NotFoundError("run not found")
+    status0 = run.status
+    state0 = run.state or {}
+    bus = get_event_bus()
+
+    async def gen():
+        yield _sse({"agent": "system", "status": status0, "message": "connected"})
+        if status0 in ("done", "error", "cancelled"):
+            yield _sse({
+                "agent": "system", "status": status0,
+                "payload": {
+                    "rendered_docx_uri": state0.get("rendered_docx_uri"),
+                    "rendered_pdf_uri": state0.get("rendered_pdf_uri"),
+                    "diff": state0.get("diff"), "flags": state0.get("flags"),
+                },
+            })
+            return
+        if status0 == "hitl":
+            yield _sse({"agent": "review_gate", "status": "hitl",
+                        "payload": {"diff": state0.get("diff"), "flags": state0.get("flags")}})
+            return
+        async for ev in bus.subscribe(str(run_id)):
+            yield _sse(ev)
+
+    return StreamingResponse(
+        gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@router.post("/flows/{run_id}/resume", response_model=RunStarted)
+async def resume(
+    run_id: uuid.UUID,
+    body: ResumeRequest,
+    background: BackgroundTasks,
+    db: AsyncSession = Depends(get_db),
+):
+    run = await db.get(Run, run_id)
+    if not run:
+        raise NotFoundError("run not found")
+    if run.status != "hitl":
+        raise BadRequestError("run is not awaiting review")
+    decisions = [d.model_dump() for d in body.decisions]
+    background.add_task(resume_run, str(run_id), decisions)
+    return RunStarted(run_id=run_id, status="running")
+
+
+@router.post("/flows/{run_id}/export")
+async def export(run_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    run = await db.get(Run, run_id)
+    if not run:
+        raise NotFoundError("run not found")
+    st = run.state or {}
+    arts = (
+        await db.execute(select(Artifact).where(Artifact.run_id == run_id))
+    ).scalars().all()
+    return {
+        "rendered_docx_uri": st.get("rendered_docx_uri"),
+        "rendered_pdf_uri": st.get("rendered_pdf_uri"),
+        "artifacts": [str(a.id) for a in arts],
+    }
+
+
+@router.post("/flows/{run_id}/cancel")
+async def cancel(run_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
+    run = await db.get(Run, run_id)
+    if not run:
+        raise NotFoundError("run not found")
+    run.status = "cancelled"
+    await db.flush()
+    await get_event_bus().publish(str(run_id), {"agent": "system", "status": "cancelled"})
+    return {"ok": True}
