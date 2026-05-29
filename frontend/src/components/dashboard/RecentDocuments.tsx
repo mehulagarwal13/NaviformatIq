@@ -12,8 +12,25 @@ import {
 } from "@/components/icons/Icons";
 import { WORKFLOW_DEFINITIONS } from "@/config/wizardSteps";
 import type { RecentDocument } from "@/types/workflow";
+import type { ProjectProgress } from "@/types/api";
 
-type StatusFilter = "all" | "active" | "completed";
+type StatusFilter = "all" | ProjectProgress;
+
+/** Badge label + colour for each derived progress state. */
+const PROGRESS_META: Record<ProjectProgress, { label: string; color: string }> = {
+  not_started: {
+    label: "Not Started",
+    color: "bg-ink-100 text-ink-600 ring-ink-200",
+  },
+  in_progress: {
+    label: "In Progress",
+    color: "bg-amber-50 text-amber-700 ring-amber-200",
+  },
+  completed: {
+    label: "Completed",
+    color: "bg-emerald-50 text-emerald-700 ring-emerald-200",
+  },
+};
 
 interface RecentAnalysesProps {
   documents: RecentDocument[];
@@ -78,10 +95,8 @@ export function RecentDocuments({
           d.id.toLowerCase().includes(q)
       );
     }
-    if (statusFilter === "completed") {
-      items = items.filter((d) => d.workflow != null);
-    } else if (statusFilter === "active") {
-      items = items.filter((d) => d.workflow != null);
+    if (statusFilter !== "all") {
+      items = items.filter((d) => d.progress === statusFilter);
     }
     return items;
   }, [documents, search, statusFilter]);
@@ -125,7 +140,8 @@ export function RecentDocuments({
               className="appearance-none rounded-lg border border-ink-200 bg-white py-2 pl-3 pr-8 text-sm font-medium text-ink-700 outline-none transition-colors focus:border-brand-400 focus:ring-2 focus:ring-brand-100"
             >
               <option value="all">All Status</option>
-              <option value="active">Active</option>
+              <option value="not_started">Not Started</option>
+              <option value="in_progress">In Progress</option>
               <option value="completed">Completed</option>
             </select>
             <ChevronDownIcon className="pointer-events-none absolute right-2 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-400" />
@@ -191,11 +207,8 @@ function CampaignCard({
 }) {
   const wf = doc.workflow ? WORKFLOW_DEFINITIONS[doc.workflow] : null;
   const wfTitle = wf?.title ?? "Workspace";
-  const status = wf ? "Completed" : "In Progress";
-  const statusColor =
-    status === "Completed"
-      ? "bg-emerald-50 text-emerald-700 ring-emerald-200"
-      : "bg-amber-50 text-amber-700 ring-amber-200";
+  const { label: statusLabel, color: statusColor } =
+    PROGRESS_META[doc.progress] ?? PROGRESS_META.not_started;
 
   // Generate a stable campaign ID from the project UUID
   const campaignId = `CAMP-${new Date(doc.lastModified).getFullYear()}-${doc.id.slice(0, 3).toUpperCase()}`;
@@ -219,7 +232,7 @@ function CampaignCard({
           <span
             className={`inline-flex items-center rounded-full px-2 py-0.5 text-[11px] font-semibold ring-1 ring-inset ${statusColor}`}
           >
-            {status}
+            {statusLabel}
           </span>
           <span className="inline-flex items-center rounded-full bg-ink-100 px-2 py-0.5 text-[11px] font-semibold text-ink-600 ring-1 ring-inset ring-ink-200">
             {wfTitle}

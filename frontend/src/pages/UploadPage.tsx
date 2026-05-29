@@ -35,7 +35,12 @@ const MAX_BYTES = 100 * 1024 * 1024; // matches backend MAX_UPLOAD_MB
 /** A file that has been uploaded or is uploading. */
 interface UploadedFile {
   id: string;
-  file: File;
+  /** Raw bytes to upload; null for entries restored from a saved project. */
+  file: File | null;
+  /** Display fields — kept independent of `file` so restored entries render. */
+  name: string;
+  size: number;
+  kind: FileKind;
   ref: DocRef | null; // null while uploading
   version: string;
   uploading: boolean;
@@ -92,6 +97,47 @@ export function UploadPage() {
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [dragging, setDragging] = useState(false);
 
+  // Re-populate the file list when resuming a saved project: the documents
+  // were uploaded in a previous session, so show them (with their server
+  // refs) instead of an empty drop zone. Runs once, only when no local files
+  // exist yet — fresh uploads set `source` themselves and must not re-seed.
+  const hydratedRef = useRef(false);
+  useEffect(() => {
+    if (hydratedRef.current || files.length > 0) return;
+    if (!source && !secondary) return;
+    const seeded: UploadedFile[] = [];
+    if (source) {
+      seeded.push({
+        id: `file-${nextId++}`,
+        file: null,
+        name: source.filename,
+        size: source.size ?? 0,
+        kind: source.kind,
+        ref: source,
+        version: "1",
+        uploading: false,
+        error: null,
+      });
+    }
+    if (secondary) {
+      seeded.push({
+        id: `file-${nextId++}`,
+        file: null,
+        name: secondary.filename,
+        size: secondary.size ?? 0,
+        kind: secondary.kind,
+        ref: secondary,
+        version: "2",
+        uploading: false,
+        error: null,
+      });
+    }
+    if (seeded.length > 0) {
+      setFiles(seeded);
+      hydratedRef.current = true;
+    }
+  }, [source, secondary, files.length]);
+
   // Create the project once, lazily, and reuse it for all uploads.
   const ensureProject = useCallback(async (): Promise<{ id: string; name: string }> => {
     if (project) return project;
@@ -104,6 +150,7 @@ export function UploadPage() {
 
   const uploadFile = useCallback(
     async (entry: UploadedFile) => {
+      if (!entry.file) return; // restored entry — already on the backend
       // Mark as uploading
       setFiles((prev) =>
         prev.map((f) =>
@@ -124,8 +171,8 @@ export function UploadPage() {
           artifactId: up.artifact_id,
           version: up.version,
           filename: up.filename,
-          kind: kindFor(entry.file),
-          size: entry.file.size,
+          kind: entry.kind,
+          size: entry.size,
           uploadedAt: new Date().toISOString(),
         };
 
@@ -177,6 +224,9 @@ export function UploadPage() {
           const entry: UploadedFile = {
             id: `file-${nextId++}`,
             file: raw,
+            name: raw.name,
+            size: raw.size,
+            kind: kindFor(raw),
             ref: null,
             version: String(currentLength + 1),
             uploading: false,
@@ -380,11 +430,11 @@ export function UploadPage() {
                       </span>
                       <div className="min-w-0 flex-1">
                         <p className="truncate text-sm font-semibold text-ink-800">
-                          {f.file.name}
+                          {f.name}
                         </p>
                         <div className="flex flex-wrap items-center gap-2 mt-0.5">
                           <span className="text-xs text-ink-500">
-                            {kindFor(f.file).toUpperCase()} · {formatBytes(f.file.size)}
+                            {f.kind.toUpperCase()} · {formatBytes(f.size)}
                           </span>
                           {f.ref && (
                             <span className="inline-flex items-center gap-1 text-xs text-emerald-700">
@@ -402,7 +452,7 @@ export function UploadPage() {
                         onClick={() => removeFile(f.id)}
                         disabled={f.uploading}
                         className="shrink-0 text-ink-400 hover:text-rose-500 transition-colors disabled:opacity-40"
-                        aria-label={`Remove ${f.file.name}`}
+                        aria-label={`Remove ${f.name}`}
                       >
                         <TrashIcon className="h-4 w-4" />
                       </button>
@@ -493,7 +543,7 @@ export function UploadPage() {
                     ? files.find((f) => {
                         const v = f.version.trim().toLowerCase();
                         return v === "1" || v === "v1" || v === "version 1";
-                      })?.file.name ?? "Uploaded"
+                      })?.name ?? "Uploaded"
                     : selectedWorkflow === "style-update"
                       ? "Label a file as Target File"
                       : "Label at least one file as Version 1"
@@ -508,7 +558,7 @@ export function UploadPage() {
                       ? files.find((f) => {
                           const v = f.version.trim().toLowerCase();
                           return v === "2" || v === "v2" || v === "version 2";
-                        })?.file.name ?? "Uploaded"
+                        })?.name ?? "Uploaded"
                       : "Label the template file as Style Template"
                   }
                 />
@@ -522,7 +572,7 @@ export function UploadPage() {
                       ? files.find((f) => {
                           const v = f.version.trim().toLowerCase();
                           return v === "2" || v === "v2" || v === "version 2";
-                        })?.file.name ?? "Uploaded"
+                        })?.name ?? "Uploaded"
                       : "Optional secondary document"
                   }
                 />

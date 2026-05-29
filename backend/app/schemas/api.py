@@ -29,6 +29,11 @@ class ProjectRead(BaseModel):
     id: uuid.UUID
     name: str
     status: str
+    # Derived workflow progress (not_started | in_progress | completed): computed
+    # at read time from uploaded documents + run outcomes, not stored. `status`
+    # above is the lifecycle field (active | archived); `progress` is what the
+    # dashboard badge reflects.
+    progress: str = "not_started"
     flow_hint: Optional[str] = None
     meta: dict = Field(default_factory=dict)
     current_step: Optional[str] = None

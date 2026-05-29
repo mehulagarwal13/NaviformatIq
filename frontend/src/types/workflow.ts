@@ -5,6 +5,8 @@
  * workflows Navi FormatiQ supports and what wizard steps each one renders.
  */
 
+import type { ProjectProgress } from "./api";
+
 export type WorkflowType =
   | "second-version"
   | "style-update"
@@ -50,6 +52,8 @@ export interface RecentDocument {
   lastModified: string;
   /** Workflow the project was created with, if known. */
   workflow: WorkflowType | null;
+  /** Derived progress for the status badge. */
+  progress: ProjectProgress;
 }
 
 /** Uploaded-file kinds the app accepts. */

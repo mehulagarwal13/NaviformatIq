@@ -10,10 +10,15 @@
 
 export type ProjectStatus = string; // "active" | "archived" | ...
 
+/** Derived workflow progress shown as the dashboard status badge. */
+export type ProjectProgress = "not_started" | "in_progress" | "completed";
+
 export interface ProjectRead {
   id: string;
   name: string;
   status: ProjectStatus;
+  /** Backend-derived progress (uploads + run outcomes). */
+  progress?: ProjectProgress;
   flow_hint?: string | null;
   meta: Record<string, unknown>;
   current_step?: string | null;

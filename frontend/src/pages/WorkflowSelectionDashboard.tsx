@@ -10,7 +10,7 @@ import {
 import { WORKFLOW_DEFINITIONS } from "@/config/wizardSteps";
 import { useWorkflow } from "@/context/WorkflowContext";
 import { useDocument } from "@/context/DocumentContext";
-import { listProjects, getProject, getDocumentVersions, createProject, deleteProject } from "@/lib/api";
+import { listProjects, getProject, getDocumentVersions, createProject, deleteProject, updateProject } from "@/lib/api";
 import { pathForStep } from "@/lib/stepRouting";
 import type {
   RecentDocument,
@@ -37,34 +37,65 @@ function isValidStep(step: string | null | undefined): step is WizardStepKey {
   return typeof step === "string" && VALID_STEPS.has(step);
 }
 
+/** The interactive "run" step for each workflow. */
+function runStepFor(workflow: WorkflowType | null): WizardStepKey {
+  if (workflow === "style-update") return "style";
+  if (workflow === "compliance-check") return "compliance";
+  return "review";
+}
+
 /**
- * Infer the best page to resume from based on completion flags and runs.
- * Walks from the most-advanced step backwards and returns the first completed one,
- * then advances by one to put the user at the *next* step to work on.
+ * Compute the set of wizard steps a project has provably reached.
+ *
+ * Combines persisted completion flags with hard signals — an uploaded source
+ * document and a started/finished run — so progress is recovered even for
+ * projects saved before completion was persisted (older rows have an empty
+ * completion map). Used both to light up the step rail and to choose a resume
+ * step.
+ */
+function reachedSteps(
+  completion: Record<string, boolean> | undefined,
+  workflow: WorkflowType | null,
+  signals: { hasSource: boolean; runStatus?: string | null }
+): Set<WizardStepKey> {
+  const reached = new Set<WizardStepKey>();
+  const comp = completion ?? {};
+  for (const k of Object.keys(comp)) {
+    if (comp[k] && isValidStep(k)) reached.add(k);
+  }
+  if (signals.hasSource) {
+    reached.add("upload");
+    reached.add("extract"); // extraction is deterministic from the stored artifact
+  }
+  if (signals.runStatus) {
+    // A run exists → the flow's interactive step was reached.
+    reached.add(runStepFor(workflow));
+  }
+  if (signals.runStatus === "done") {
+    // Output produced → render + terminal steps are ready to view.
+    reached.add("generate"); // regenerate renders here (ignored by flows without it)
+    reached.add("export");
+  }
+  return reached;
+}
+
+/**
+ * Pick the page to resume on: the furthest step the project reached that
+ * belongs to this workflow. Landing on the last *reached* step (rather than
+ * the one after) keeps a finished project on its output instead of overshooting
+ * into an empty downstream step.
  */
 function inferResumeStep(
-  completion: Record<string, boolean> | undefined,
+  reached: Set<WizardStepKey>,
   workflow: WorkflowType | null
 ): WizardStepKey {
   const def = WORKFLOW_DEFINITIONS[workflow ?? "second-version"];
   const stepKeys = def.steps.map((s) => s.key);
-  const comp = completion ?? {};
-
-  // Find the last completed step
-  let lastCompletedIdx = -1;
+  let lastIdx = -1;
   for (let i = 0; i < stepKeys.length; i++) {
-    if (comp[stepKeys[i]]) lastCompletedIdx = i;
+    if (reached.has(stepKeys[i])) lastIdx = i;
   }
-
-  // Navigate to the step *after* the last completed one (so the user
-  // can continue where they left off). If we're at the end, stay there.
-  if (lastCompletedIdx >= 0) {
-    const nextIdx = Math.min(lastCompletedIdx + 1, stepKeys.length - 1);
-    return stepKeys[nextIdx];
-  }
-
-  // Nothing completed — if there's a source doc, at least go to extract
-  return "upload";
+  return lastIdx >= 0 ? stepKeys[lastIdx] : "upload";
 }
 
 /**
@@ -87,7 +118,6 @@ export function WorkflowSelectionDashboard() {
     setSecondary,
     setRunId,
     hydrateCompletion,
-    markComplete,
     reset,
   } = useDocument();
 
@@ -106,6 +136,7 @@ export function WorkflowSelectionDashboard() {
             name: p.name,
             lastModified: p.updated_at ?? p.created_at ?? new Date().toISOString(),
             workflow: isWorkflow(p.flow_hint) ? p.flow_hint : null,
+            progress: p.progress ?? "not_started",
           }))
         );
       })
@@ -153,13 +184,10 @@ export function WorkflowSelectionDashboard() {
       setWorkflowName(detail.name);
       setProject({ id: detail.id, name: detail.name });
 
-      // ── 2. Restore completion flags from DB ────────────────────────
-      if (detail.completion && Object.keys(detail.completion).length > 0) {
-        hydrateCompletion(detail.completion);
-      }
-
-      // ── 3. Restore source document (uploaded file) ─────────────────
+      // ── 2. Restore source document (uploaded file) ─────────────────
+      // (completion is hydrated below, once progress signals are known)
       const srcDoc = detail.documents.find((d) => d.kind === "source") ?? detail.documents[0];
+      let sourceRestored = false;
       if (srcDoc) {
         try {
           const versions = await getDocumentVersions(detail.id, srcDoc.id);
@@ -172,6 +200,7 @@ export function WorkflowSelectionDashboard() {
               filename: srcDoc.display_name,
               kind: kindFromName(srcDoc.display_name),
             });
+            sourceRestored = true;
           }
         } catch {
           /* doc versions not available — leave source null */
@@ -201,33 +230,36 @@ export function WorkflowSelectionDashboard() {
         }
       }
 
-      // ── 5. Restore run ID from latest non-cancelled run ────────────
-      if (detail.runs.length > 0) {
-        const activeRun = detail.runs.find(
-          (r) => r.status !== "cancelled"
-        );
-        if (activeRun) {
-          setRunId(activeRun.id);
-        }
-      }
+      // ── 4. Restore run ID from latest non-cancelled run ────────────
+      const activeRun = detail.runs.find((r) => r.status !== "cancelled") ?? null;
+      if (activeRun) setRunId(activeRun.id);
 
-      // ── 6. Navigate to the right page ──────────────────────────────
-      // Use the persisted current_step if valid, otherwise infer from
-      // completion flags and the workflow definition.
-      let targetStep: WizardStepKey;
-      if (isValidStep(detail.current_step)) {
-        targetStep = detail.current_step;
-      } else {
-        targetStep = inferResumeStep(
-          detail.completion,
-          wf
-        );
-      }
+      // ── 5. Recover progress + choose the resume step ───────────────
+      // Persisted completion flags are authoritative, but older projects
+      // saved them as {}, so fall back to hard signals (source doc + run).
+      const reached = reachedSteps(detail.completion, wf, {
+        hasSource: sourceRestored,
+        runStatus: activeRun?.status,
+      });
+      const mergedCompletion = Object.fromEntries(
+        [...reached].map((k) => [k, true])
+      );
+      hydrateCompletion(mergedCompletion);
 
-      // If we have a source doc but the target step needs it, make sure
-      // upload is considered complete
-      if (srcDoc && targetStep !== "upload") {
-        markComplete("upload");
+      // Resume on the page the user last visited if it was persisted;
+      // otherwise the furthest reached step.
+      const targetStep: WizardStepKey = isValidStep(detail.current_step)
+        ? detail.current_step
+        : inferResumeStep(reached, wf);
+
+      // Backfill the DB so the next reopen is exact (no-op if already set).
+      if (reached.size > 0) {
+        updateProject(detail.id, {
+          completion: mergedCompletion,
+          current_step: targetStep,
+        }).catch(() => {
+          /* backend offline — sessionStorage still carries the pipeline */
+        });
       }
 
       navigate(pathForStep(targetStep));
