@@ -28,8 +28,12 @@ _REWRITE_SYSTEM = (
     "You are a precise document editor. You rewrite a section of a draft "
     "report so that it fits the target template's section title and voice "
     "while preserving every factual claim, number, and named entity from "
-    "the source. Domain glossary terms must appear verbatim. Output plain "
-    "text only (no markdown headings, no JSON)."
+    "the source. Domain glossary terms must appear verbatim.\n"
+    "PRESERVE STRUCTURE so the document re-formats cleanly: write each bullet "
+    "point on its own line starting with '- ', and each numbered step on its "
+    "own line starting with '1.', '2.', '3.' …; keep ordinary paragraphs as "
+    "plain lines separated by a blank line. Do NOT output markdown headings "
+    "(no '#'), tables, or JSON, and never emit an empty bullet or number."
 )
 
 
@@ -73,7 +77,10 @@ def rewrite_section(
 _RAG_SYSTEM = (
     "You write a section of a regulatory report by synthesizing only from "
     "the provided source passages. Every claim must trace to a source; tag "
-    "each sentence with [src:doc#chunk]. Output plain text only."
+    "each sentence with [src:doc#chunk]. Write bullet points on their own "
+    "lines starting with '- ' and numbered steps starting with '1.', '2.' … "
+    "Keep ordinary paragraphs as plain lines. No markdown headings or JSON, "
+    "and never emit an empty bullet or number."
 )
 
 

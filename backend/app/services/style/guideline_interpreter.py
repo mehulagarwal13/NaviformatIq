@@ -38,6 +38,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from docx.oxml.ns import qn
 from pydantic import BaseModel, Field
 
 
@@ -104,6 +105,8 @@ class ListSpec(BaseModel):
     bullet_indent_in: Optional[float] = None
     bullet_hanging_in: Optional[float] = None
     number_format: Optional[str] = None
+    space_before_pt: Optional[float] = None
+    space_after_pt: Optional[float] = None
 
 
 class HeaderFooterSpec(BaseModel):
@@ -118,6 +121,21 @@ class HeaderFooterSpec(BaseModel):
     footer_border_color_hex: Optional[str] = None
 
 
+class TitleBlockSpec(BaseModel):
+    """Look of one masthead element (document title / subtitle / metadata line)."""
+    font: Optional[str] = None
+    size_pt: Optional[float] = None
+    bold: Optional[bool] = None
+    italic: Optional[bool] = None
+    color_hex: Optional[str] = None
+    alignment: Optional[str] = None        # left|center|right|justify
+    space_before_pt: Optional[float] = None
+    space_after_pt: Optional[float] = None
+
+    def has_values(self) -> bool:
+        return any(getattr(self, f) is not None for f in self.model_fields)
+
+
 class StyleSpec(BaseModel):
     """A normalized, applier-ready description of a formatting guideline.
 
@@ -129,6 +147,11 @@ class StyleSpec(BaseModel):
     table: TableSpec = Field(default_factory=TableSpec)
     lists: ListSpec = Field(default_factory=ListSpec)
     header_footer: HeaderFooterSpec = Field(default_factory=HeaderFooterSpec)
+    # Masthead looks — applied as direct formatting to the recognised title /
+    # subtitle / metadata paragraphs of the content document.
+    title: TitleBlockSpec = Field(default_factory=TitleBlockSpec)
+    subtitle: TitleBlockSpec = Field(default_factory=TitleBlockSpec)
+    metadata: TitleBlockSpec = Field(default_factory=TitleBlockSpec)
     colors: dict[str, str] = Field(default_factory=dict)
     accent_color_hex: Optional[str] = None
     # Anything the spec mentioned that has no structured home (e.g. required
@@ -142,6 +165,7 @@ class StyleSpec(BaseModel):
             or self.body.font or self.body.size_pt
             or any(getattr(self.page, f) is not None for f in self.page.model_fields)
             or self.colors or self.accent_color_hex
+            or self.title.has_values() or self.subtitle.has_values()
             or any(getattr(self.table, f) is not None for f in self.table.model_fields)
         )
 
@@ -302,6 +326,21 @@ def _coerce_bool(v: Any) -> Optional[bool]:
     if s in ("false", "no", "0", "off", "none", "regular", "normal"):
         return False
     return None
+
+
+def _clean_bullet_char(v: Any) -> Optional[str]:
+    """A bullet glyph clean enough to store/show. Strips control/whitespace,
+    maps Symbol-font bullets to '•', rejects alphanumerics (mis-extractions)."""
+    if not v:
+        return None
+    s = "".join(c for c in str(v) if ord(c) >= 0x20 and not c.isspace())
+    if not s:
+        return None
+    if s in ("\xb7", "·"):
+        return "•"
+    if len(s) > 2 or any(c.isalnum() for c in s):
+        return None
+    return s
 
 
 def _coerce_align(v: Any) -> Optional[str]:
@@ -472,8 +511,12 @@ _SPEC_SCHEMA_HINT = """Return ONLY a JSON object with this shape (omit unknown f
             "border_color_hex":"CCCCCC","border_width_pt":0.5,
             "cell_padding_top_in":0.06,"cell_padding_left_in":0.08,
             "body_font":"Arial","body_size_pt":10},
+  "title_block": {
+     "title":   {"font":"Arial","size_pt":16,"bold":true,"color_hex":"2E5496","alignment":"center"},
+     "subtitle":{"font":"Arial","size_pt":14,"bold":true,"color_hex":"000000","alignment":"center"},
+     "metadata":{"font":"Arial","size_pt":10,"color_hex":"666666","alignment":"center"}},
   "lists": {"bullet_char":"\\u2022","bullet_indent_in":0.5,"bullet_hanging_in":0.25,
-            "number_format":"decimal"},
+            "number_format":"decimal","space_before_pt":0,"space_after_pt":4},
   "header_footer": {"header_left":"...","header_right":"...","footer_left":"...",
                     "footer_right":"Page X of Y","font":"Arial","size_pt":9,
                     "color_hex":"666666","header_border_color_hex":"2E5496",
@@ -592,11 +635,30 @@ def _spec_from_dict(raw: dict[str, Any]) -> StyleSpec:
 
     l = raw.get("lists") or {}
     lists = ListSpec(
-        bullet_char=l.get("bullet_char") or None,
+        bullet_char=_clean_bullet_char(l.get("bullet_char")),
         bullet_indent_in=num(l, "bullet_indent_in"),
         bullet_hanging_in=num(l, "bullet_hanging_in"),
         number_format=l.get("number_format") or None,
+        space_before_pt=num(l, "space_before_pt", "space_before"),
+        space_after_pt=num(l, "space_after_pt", "space_after"),
     )
+
+    def _title_block(d: dict) -> TitleBlockSpec:
+        return TitleBlockSpec(
+            font=d.get("font") or None,
+            size_pt=num(d, "size_pt", "size"),
+            bold=_coerce_bool(d.get("bold")),
+            italic=_coerce_bool(d.get("italic")),
+            color_hex=_coerce_hex(d.get("color_hex") or d.get("color")),
+            alignment=_coerce_align(d.get("alignment")),
+            space_before_pt=num(d, "space_before_pt", "space_before"),
+            space_after_pt=num(d, "space_after_pt", "space_after"),
+        )
+
+    tb_in = raw.get("title_block") or {}
+    title = _title_block(tb_in.get("title") or {})
+    subtitle = _title_block(tb_in.get("subtitle") or {})
+    metadata = _title_block(tb_in.get("metadata") or {})
 
     hf = raw.get("header_footer") or {}
     header_footer = HeaderFooterSpec(
@@ -622,6 +684,7 @@ def _spec_from_dict(raw: dict[str, Any]) -> StyleSpec:
     return StyleSpec(
         page=page, body=body, headings=headings, table=table, lists=lists,
         header_footer=header_footer, colors=colors,
+        title=title, subtitle=subtitle, metadata=metadata,
         accent_color_hex=_coerce_hex(raw.get("accent_color_hex")),
         notes=notes,
     )
@@ -635,6 +698,36 @@ def _backfill_spec(spec: StyleSpec, digest: StyleSourceDigest) -> StyleSpec:
             r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
             if 40 < max(r, g, b) and min(r, g, b) < 220:
                 spec.accent_color_hex = hx
+                break
+
+    # Title block backfill from any heading rule named "Title"/"Subtitle" — many
+    # guidelines describe the masthead as those named styles in the typography
+    # table rather than in a dedicated title_block section.
+    by_name = {(h.style_name or "").strip().lower(): h for h in spec.headings if h.style_name}
+    if not spec.title.has_values() and "title" in by_name:
+        h = by_name["title"]
+        spec.title = TitleBlockSpec(
+            font=h.font, size_pt=h.size_pt, bold=h.bold if h.bold is not None else True,
+            color_hex=h.color_hex or spec.accent_color_hex, alignment=h.alignment or "center",
+        )
+    if not spec.subtitle.has_values() and ("subtitle" in by_name or "document subtitle" in by_name):
+        h = by_name.get("subtitle") or by_name.get("document subtitle")
+        spec.subtitle = TitleBlockSpec(
+            font=h.font, size_pt=h.size_pt, bold=h.bold if h.bold is not None else True,
+            color_hex=h.color_hex, alignment=h.alignment or "center",
+        )
+    # Drop the masthead pseudo-headings from the heading list so the applier
+    # doesn't try to bind them to "Heading N" / "Title" styles in the content.
+    spec.headings = [
+        h for h in spec.headings
+        if (h.style_name or "").strip().lower() not in ("title", "subtitle", "document subtitle", "document title")
+    ]
+    # Metadata colour from the palette ("Metadata / Footer #666666") if unset.
+    if not spec.metadata.color_hex:
+        for name, hx in spec.colors.items():
+            if any(k in name.lower() for k in ("metadata", "footer", "muted", "gray", "grey")):
+                spec.metadata.color_hex = hx
+                spec.metadata.alignment = spec.metadata.alignment or "center"
                 break
     return spec
 
@@ -711,6 +804,245 @@ def _heuristic_interpret(digest: StyleSourceDigest) -> StyleSpec:
         colors=colors,
         accent_color_hex=accent,
         notes=notes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Example profiling — read a formatted example .docx into a StyleSpec
+# ---------------------------------------------------------------------------
+#
+# The example path transplants the example's styles.xml/theme for maximum
+# fidelity, but the structural upgrade (masthead, tables, header/footer) still
+# needs concrete values. This reads them straight off the example's OOXML so the
+# *same* structure-aware applier drives both the example and guideline paths.
+
+def _rgb_or_none(color) -> Optional[str]:
+    try:
+        if color is not None and color.type is not None and color.rgb is not None:
+            return str(color.rgb)
+    except Exception:
+        return None
+    return None
+
+
+def _align_name(alignment) -> Optional[str]:
+    if alignment is None:
+        return None
+    return {0: "left", 1: "center", 2: "right", 3: "justify"}.get(int(alignment))
+
+
+def _pt(v) -> Optional[float]:
+    try:
+        return round(v.pt, 1) if v is not None else None
+    except Exception:
+        return None
+
+
+def _read_docdefaults(doc) -> tuple[Optional[str], Optional[float]]:
+    import re as _re
+
+    try:
+        dd = doc.styles.element.find(qn("w:docDefaults"))
+        rpr = dd.find(qn("w:rPrDefault")).find(qn("w:rPr")) if dd is not None else None
+    except Exception:
+        rpr = None
+    if rpr is None:
+        return None, None
+    font = None
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is not None:
+        font = rfonts.get(qn("w:ascii")) or rfonts.get(qn("w:hAnsi"))
+    size = None
+    sz = rpr.find(qn("w:sz"))
+    if sz is not None and sz.get(qn("w:val")):
+        try:
+            size = float(sz.get(qn("w:val"))) / 2.0
+        except (TypeError, ValueError):
+            size = None
+    return font, size
+
+
+def _first_run(cell):
+    for para in cell.paragraphs:
+        for r in para.runs:
+            if (r.text or "").strip():
+                return r
+    return None
+
+
+def _cell_fill(cell) -> Optional[str]:
+    shd = cell._tc.find(".//" + qn("w:shd"))
+    if shd is None:
+        return None
+    fill = shd.get(qn("w:fill"))
+    return fill.upper() if fill and fill.lower() != "auto" else None
+
+
+def _has_bottom_border(style) -> Optional[bool]:
+    try:
+        pPr = style.element.find(qn("w:pPr"))
+        pBdr = pPr.find(qn("w:pBdr")) if pPr is not None else None
+        return pBdr is not None and pBdr.find(qn("w:bottom")) is not None
+    except Exception:
+        return None
+
+
+def _table_border(tbl) -> tuple[Optional[str], Optional[float]]:
+    try:
+        borders = tbl._tbl.tblPr.find(qn("w:tblBorders"))
+        if borders is None:
+            return None, None
+        edge = borders.find(qn("w:top"))
+        if edge is None:
+            edge = borders.find(qn("w:insideH"))
+        if edge is None:
+            return None, None
+        color = edge.get(qn("w:color"))
+        sz = edge.get(qn("w:sz"))
+        width = float(sz) / 8.0 if sz else None
+        return (color.upper() if color and color.lower() != "auto" else None), width
+    except Exception:
+        return None, None
+
+
+def profile_example_to_spec(docx_bytes: bytes) -> StyleSpec:
+    """Profile a formatted example .docx into a :class:`StyleSpec`.
+
+    Unknown values are left ``None`` so the applier preserves whatever the
+    transplanted styles already provide (None never clobbers a real value)."""
+    from docx import Document
+
+    doc = Document(io.BytesIO(docx_bytes))
+    dd_font, dd_size = _read_docdefaults(doc)
+
+    try:
+        normal = doc.styles["Normal"]
+    except KeyError:
+        normal = None
+    body = BodySpec(
+        font=(normal.font.name if normal and normal.font.name else dd_font),
+        size_pt=(_pt(normal.font.size) if normal and normal.font.size else dd_size),
+        color_hex=_rgb_or_none(normal.font.color) if normal else None,
+        alignment=_align_name(normal.paragraph_format.alignment) if normal else None,
+        space_after_pt=_pt(normal.paragraph_format.space_after) if normal else None,
+    )
+
+    headings: list[HeadingRule] = []
+    accent = None
+    for lvl in range(1, 5):
+        try:
+            st = doc.styles[f"Heading {lvl}"]
+        except KeyError:
+            continue
+        pf = st.paragraph_format
+        color = _rgb_or_none(st.font.color)
+        if lvl == 1 and color:
+            accent = color
+        headings.append(HeadingRule(
+            level=lvl,
+            font=st.font.name or None,
+            size_pt=_pt(st.font.size),
+            bold=bool(st.font.bold) if st.font.bold is not None else None,
+            color_hex=color,
+            space_before_pt=_pt(pf.space_before),
+            space_after_pt=_pt(pf.space_after),
+            bottom_border=_has_bottom_border(st),
+        ))
+
+    # Masthead — the leading non-empty paragraphs before the first heading.
+    title = subtitle = metadata = None
+    seq = []
+    for p in doc.paragraphs:
+        sname = p.style.name if p.style else ""
+        if sname.startswith("Heading"):
+            break
+        if not (p.text or "").strip():
+            continue
+        runs = [r for r in p.runs if (r.text or "").strip()]
+        if runs:
+            seq.append((p, runs[0]))
+        if len(seq) >= 3:
+            break
+
+    def _look(pair) -> TitleBlockSpec:
+        p, r = pair
+        return TitleBlockSpec(
+            font=r.font.name or None,
+            size_pt=_pt(r.font.size),
+            bold=bool(r.font.bold) if r.font.bold is not None else None,
+            color_hex=_rgb_or_none(r.font.color),
+            alignment=_align_name(p.paragraph_format.alignment) or "center",
+        )
+
+    title = _look(seq[0]) if len(seq) >= 1 else TitleBlockSpec()
+    subtitle = _look(seq[1]) if len(seq) >= 2 else TitleBlockSpec()
+    metadata = _look(seq[2]) if len(seq) >= 3 else TitleBlockSpec()
+    if not accent and title.color_hex:
+        accent = title.color_hex
+
+    # Tables — header fill + text, an alternating row fill, borders, body font.
+    table = TableSpec()
+    if doc.tables:
+        tbl = doc.tables[0]
+        if tbl.rows:
+            hdr = tbl.rows[0]
+            table.header_fill_hex = _cell_fill(hdr.cells[0])
+            hr = _first_run(hdr.cells[0])
+            if hr is not None:
+                table.header_text_hex = _rgb_or_none(hr.font.color)
+                table.header_bold = bool(hr.font.bold) if hr.font.bold is not None else None
+                table.header_font = hr.font.name or None
+                table.header_size_pt = _pt(hr.font.size)
+        for row in tbl.rows[1:]:
+            f = _cell_fill(row.cells[0])
+            if f and f != table.header_fill_hex:
+                table.alt_row_fill_hex = f
+                break
+        if len(tbl.rows) > 1:
+            br = _first_run(tbl.rows[1].cells[0])
+            if br is not None:
+                table.body_font = br.font.name or None
+                table.body_size_pt = _pt(br.font.size)
+        table.border_color_hex, table.border_width_pt = _table_border(tbl)
+
+    # Header/footer styling (text is derived from the content, not copied).
+    hf = HeaderFooterSpec()
+    try:
+        sec = doc.sections[0]
+        hr = next((r for p in sec.header.paragraphs for r in p.runs if (r.text or "").strip()), None)
+        fr = next((r for p in sec.footer.paragraphs for r in p.runs if (r.text or "").strip()), None)
+        ref = hr or fr
+        if ref is not None:
+            hf.font = ref.font.name or None
+            hf.size_pt = _pt(ref.font.size)
+            hf.color_hex = _rgb_or_none(ref.font.color)
+        ftxt = " ".join(p.text for p in sec.footer.paragraphs)
+        if "confidential" in ftxt.lower():
+            hf.footer_left = "CONFIDENTIAL — For Internal Use Only"
+    except Exception:
+        pass
+
+    page = PageSpec()
+    try:
+        sec = doc.sections[0]
+        page = PageSpec(
+            width_in=round(sec.page_width.inches, 2),
+            height_in=round(sec.page_height.inches, 2),
+            orientation="portrait" if int(sec.orientation) == 0 else "landscape",
+            margin_top_in=round(sec.top_margin.inches, 2),
+            margin_bottom_in=round(sec.bottom_margin.inches, 2),
+            margin_left_in=round(sec.left_margin.inches, 2),
+            margin_right_in=round(sec.right_margin.inches, 2),
+        )
+    except Exception:
+        pass
+
+    colors = {"Accent": accent} if accent else {}
+    return StyleSpec(
+        page=page, body=body, headings=headings, table=table,
+        lists=ListSpec(space_after_pt=4.0),
+        header_footer=hf, title=title, subtitle=subtitle, metadata=metadata,
+        accent_color_hex=accent, colors=colors,
     )
 
 

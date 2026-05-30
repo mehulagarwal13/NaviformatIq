@@ -121,17 +121,17 @@ def apply_styling_to_content(content_uri: str, style_source_uri: str) -> dict[st
 
 
 def transfer_style_between_docs(content_uri: str, style_uri: str) -> dict[str, Any]:
-    from app.services.style.style_engine import transfer_style
+    from app.services.style.style_engine import transfer_style_smart
 
-    out = transfer_style(
+    outcome = transfer_style_smart(
         _load(content_uri), filename_from_uri(content_uri, "content.docx"),
         _load(style_uri), filename_from_uri(style_uri, "style"),
-        normalize_fonts=True, promote_headings=True,
+        mode="auto", normalize_fonts=True, promote_headings=True,
     )
     storage = get_storage()
     key = storage.make_key(project_id="chat", kind="rendered", filename="restyled.docx")
-    obj = storage.put(out, key=key, content_type=DOCX_MIME)
-    return {"artifact_uri": obj.uri}
+    obj = storage.put(outcome.docx_bytes, key=key, content_type=DOCX_MIME)
+    return {"artifact_uri": obj.uri, "summary": outcome.summary, "structure": outcome.structure}
 
 
 def retrieve_domain_context(domain_id: str, query: str) -> dict[str, Any]:

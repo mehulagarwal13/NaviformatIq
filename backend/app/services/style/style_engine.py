@@ -1205,8 +1205,41 @@ class StyleTransferOutcome:
     confidence: float
     reason: str
     summary: str              # human-readable description of what was applied
-    spec: Optional[dict]      # StyleSpec.model_dump() when a guideline was used
+    spec: Optional[dict]      # StyleSpec.model_dump() (guideline or profiled example)
     warnings: list[str] = field(default_factory=list)
+    # Counts from the structure-recognition pass (headings/lists/tables found).
+    structure: Optional[dict] = None
+
+
+def _profile_to_spec(profile: "StyleProfile"):
+    """Map a PDF/DOCX :class:`StyleProfile` into a :class:`StyleSpec` so the
+    structure-aware applier can drive the example path uniformly."""
+    from app.services.style.guideline_interpreter import (
+        BodySpec, HeadingRule, ListSpec, PageSpec, StyleSpec,
+    )
+
+    headings = [
+        HeadingRule(
+            level=lvl, font=hs.font, size_pt=hs.size_pt, bold=hs.bold,
+            italic=hs.italic, underline=hs.underline, color_hex=hs.color_hex,
+            alignment=hs.alignment, space_before_pt=hs.space_before_pt,
+            space_after_pt=hs.space_after_pt,
+        )
+        for lvl, hs in sorted(profile.heading_scale.items())
+    ]
+    t, b, l, r = profile.margins_in
+    return StyleSpec(
+        body=BodySpec(
+            font=profile.body_font, size_pt=profile.body_size_pt,
+            color_hex=profile.body_color_hex, alignment=profile.body_alignment,
+            line_spacing=profile.line_spacing, space_after_pt=profile.space_after_pt,
+        ),
+        headings=headings,
+        page=PageSpec(margin_top_in=t, margin_bottom_in=b, margin_left_in=l, margin_right_in=r),
+        lists=ListSpec(space_after_pt=4.0),
+        accent_color_hex=profile.accent_color_hex,
+        colors={"Accent": profile.accent_color_hex} if profile.accent_color_hex else {},
+    )
 
 
 def transfer_style_smart(
@@ -1228,8 +1261,10 @@ def transfer_style_smart(
         decide_style_mode,
         extract_style_source_text,
         interpret_guideline,
+        profile_example_to_spec,
         style_spec_summary,
     )
+    from app.services.style.structure_apply import apply_structured_style
 
     if not _looks_like_docx(content_bytes):
         raise ValueError(
@@ -1240,46 +1275,55 @@ def transfer_style_smart(
     digest = extract_style_source_text(style_bytes, style_name)
     effective, cls = decide_style_mode(digest, mode)
     warnings: list[str] = []
+    style_is_pdf = _looks_like_pdf(style_bytes) or style_name.lower().endswith(".pdf")
+    use_llm = promote_headings  # the "promote headings" toggle now gates LLM understanding
 
+    # ── Resolve a StyleSpec + a transplant source from the style document ──
+    transplant: Optional[bytes] = None
+    spec = None
     if effective == "guideline":
         spec = interpret_guideline(digest)
         if spec.is_empty():
             warnings.append(
-                "No concrete formatting rules could be extracted from the "
-                "guideline — falling back to copying the document's own look."
+                "No concrete formatting rules detected in the guideline — "
+                "profiling its own appearance instead."
             )
-            out = transfer_style(
-                content_bytes, content_name, style_bytes, style_name,
-                normalize_fonts=normalize_fonts, promote_headings=promote_headings,
-            )
-            return StyleTransferOutcome(
-                docx_bytes=out, mode_used="example", detected_kind=cls.kind,
-                confidence=cls.confidence, reason=cls.reason,
-                summary="No rules detected; transplanted the document's own styling.",
-                spec=None, warnings=warnings,
-            )
-        result, applied = apply_style_spec_to_docx(
-            content_bytes, spec,
-            normalize_fonts=normalize_fonts, promote_headings=promote_headings,
-        )
-        warnings.extend(applied)
-        if spec.notes:
-            warnings.extend(f"Guideline note: {n}" for n in spec.notes[:5])
-        return StyleTransferOutcome(
-            docx_bytes=result, mode_used="guideline", detected_kind=cls.kind,
-            confidence=cls.confidence, reason=cls.reason,
-            summary=style_spec_summary(spec),
-            spec=spec.model_dump(exclude_none=True), warnings=warnings,
-        )
+            effective = "example"
+            spec = None
+    if spec is None:  # example path (or guideline fell back)
+        if style_is_pdf:
+            spec = _profile_to_spec(profile_from_pdf(style_bytes))
+        else:
+            spec = profile_example_to_spec(style_bytes)
+            transplant = style_bytes  # transplant the example's styles.xml/theme too
+        mode_used = "example"
+    else:
+        mode_used = "guideline"
 
-    # Example path — transplant OOXML (docx) or profile + apply (pdf).
-    out = transfer_style(
-        content_bytes, content_name, style_bytes, style_name,
-        normalize_fonts=normalize_fonts, promote_headings=promote_headings,
+    # ── Recognise the content's structure and apply the spec meticulously ──
+    outcome = apply_structured_style(
+        content_bytes, spec,
+        transplant_style_bytes=transplant,
+        normalize_fonts=normalize_fonts,
+        use_llm=use_llm,
     )
+    warnings.extend(outcome.warnings)
+    if spec.notes:
+        warnings.extend(f"Guideline note: {n}" for n in spec.notes[:5])
+
+    s = outcome.plan_summary
+    struct_bits = (
+        f"recognised {s.get('headings', 0)} heading(s), {s.get('list_items', 0)} "
+        f"list item(s), {s.get('tables', 0)} table(s)"
+    )
+    if mode_used == "guideline":
+        summary = f"{style_spec_summary(spec)} — {struct_bits}."
+    else:
+        summary = f"Profiled the example's look and {struct_bits}."
+
     return StyleTransferOutcome(
-        docx_bytes=out, mode_used="example", detected_kind=cls.kind,
-        confidence=cls.confidence, reason=cls.reason,
-        summary="Transplanted the example document's visual identity.",
-        spec=None, warnings=warnings,
+        docx_bytes=outcome.docx_bytes, mode_used=mode_used, detected_kind=cls.kind,
+        confidence=cls.confidence, reason=cls.reason, summary=summary,
+        spec=spec.model_dump(exclude_none=True), warnings=warnings,
+        structure=outcome.plan_summary,
     )

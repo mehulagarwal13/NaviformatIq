@@ -127,16 +127,21 @@ async def style_apply_node(state: dict[str, Any]) -> dict[str, Any]:
             "reason": outcome.reason,
             "summary": outcome.summary,
             "spec": outcome.spec,
+            "structure": outcome.structure,
         }
+        s = outcome.structure or {}
+        struct_note = (
+            f"Understood the document: {s.get('headings', 0)} heading(s), "
+            f"{s.get('list_items', 0)} list item(s), {s.get('tables', 0)} table(s)."
+        )
         if outcome.mode_used == "guideline":
             warnings.append(
                 f"Style template read as a STYLE GUIDE "
-                f"({outcome.confidence:.0%} confidence) — applied {outcome.summary}."
+                f"({outcome.confidence:.0%} confidence). {struct_note}"
             )
         else:
             warnings.append(
-                "Style template treated as an example document — "
-                "transplanted its visual identity onto your content."
+                f"Style template profiled as an example document. {struct_note}"
             )
         warnings.extend(outcome.warnings)
 

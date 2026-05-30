@@ -76,6 +76,31 @@ export interface ArtifactRead {
   size_bytes: number;
 }
 
+/* ── exports (download hub) ────────────────────────────────────────────── */
+
+/** Grouping for the export catalog; the UI renders sections in this order. */
+export type ExportCategory = "document" | "formatting" | "data" | "report";
+
+/** One downloadable deliverable the backend can produce for a finished run. */
+export interface ExportItem {
+  id: string;
+  category: ExportCategory;
+  label: string;
+  description: string;
+  format: string; // "docx" | "pdf" | "json"
+  filename: string;
+  available: boolean;
+  /** Why it's unavailable (e.g. LibreOffice missing for PDF). */
+  reason?: string | null;
+  /** Set when the deliverable maps to a stored artifact (presign-capable). */
+  artifact_id?: string | null;
+  size_bytes?: number | null;
+}
+
+export interface ExportManifest {
+  exports: ExportItem[];
+}
+
 /* ── flows / runs ──────────────────────────────────────────────────────── */
 
 export type FlowName = "regenerate" | "style" | "compliance";
@@ -140,6 +165,31 @@ export interface RunDetail {
   warnings: string[];
   error?: string | null;
   artifacts: ArtifactRead[];
+  /** Flow 2: detected style-source kind, applied spec, and recognised structure. */
+  style_interpretation?: StyleInterpretation | null;
+}
+
+/** Counts from the structure-recognition pass over the content document. */
+export interface RecognisedStructure {
+  headings?: number;
+  heading_levels?: Record<string, number>;
+  list_items?: number;
+  list_bullet?: number;
+  list_numbered?: number;
+  tables?: number;
+  title_block?: number;
+  method?: string;
+}
+
+/** What Flow 2 detected + did, stored on the run for the result view. */
+export interface StyleInterpretation {
+  mode_used?: "guideline" | "example";
+  detected_kind?: "guideline" | "example";
+  confidence?: number;
+  reason?: string;
+  summary?: string;
+  spec?: StyleSpec | null;
+  structure?: RecognisedStructure | null;
 }
 
 /** Reviewer decision sent back to resume a paused (HITL) run. */
@@ -212,6 +262,16 @@ export interface StyleSpecHeading {
   bottom_border?: boolean | null;
 }
 
+/** Look of one masthead element (title / subtitle / metadata line). */
+export interface StyleTitleBlock {
+  font?: string | null;
+  size_pt?: number | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  color_hex?: string | null;
+  alignment?: string | null;
+}
+
 /** The structured style rules extracted from a guideline (subset used for display). */
 export interface StyleSpec {
   page?: {
@@ -238,6 +298,14 @@ export interface StyleSpec {
     header_bold?: boolean | null;
     alt_row_fill_hex?: string | null;
     border_color_hex?: string | null;
+  };
+  title?: StyleTitleBlock;
+  subtitle?: StyleTitleBlock;
+  metadata?: StyleTitleBlock;
+  lists?: {
+    bullet_char?: string | null;
+    bullet_indent_in?: number | null;
+    space_after_pt?: number | null;
   };
   header_footer?: Record<string, unknown>;
   colors?: Record<string, string>;

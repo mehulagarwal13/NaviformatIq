@@ -21,6 +21,7 @@ import { useRun } from "@/lib/useRun";
 import { pathForStep } from "@/lib/stepRouting";
 import type {
   DocumentStyling,
+  RecognisedStructure,
   StyleInterpretResponse,
   StyleSourceMode,
   StyleSpec,
@@ -185,6 +186,9 @@ export function StylePage() {
               {source.filename} now follows {secondary.filename}
               {isGuideline ? "'s formatting rules" : "'s formatting"}. Continue to Export to download the result.
             </p>
+            {run.style_interpretation?.structure && (
+              <StructureStats structure={run.style_interpretation.structure} />
+            )}
             {run.warnings && run.warnings.length > 0 && (
               <details className="mt-2 w-full text-left">
                 <summary className="cursor-pointer text-xs font-semibold text-ink-500 hover:text-ink-700">
@@ -257,8 +261,8 @@ export function StylePage() {
                     onChange={setNormalizeFonts}
                   />
                   <Toggle
-                    label="Promote headings"
-                    hint="Detect bold paragraphs and map them to heading styles."
+                    label="Deep understanding"
+                    hint="Use AI to recognize headings, lists and tables in flat documents and rebuild them."
                     checked={promoteHeadings}
                     onChange={setPromoteHeadings}
                   />
@@ -434,6 +438,35 @@ function InterpretedRules({ spec, notes }: { spec: StyleSpec; notes: string[] })
           </RuleBlock>
         )}
 
+        {/* Title block (masthead) */}
+        {(spec.title?.size_pt || spec.subtitle?.size_pt || spec.metadata?.size_pt) && (
+          <RuleBlock icon={<HeadingIcon className="h-3.5 w-3.5" />} title="Title block">
+            <ul className="w-full space-y-1.5">
+              {(
+                [
+                  ["Title", spec.title],
+                  ["Subtitle", spec.subtitle],
+                  ["Metadata", spec.metadata],
+                ] as const
+              )
+                .filter(([, t]) => t && (t.size_pt || t.font))
+                .map(([label, t]) => (
+                  <li key={label} className="flex flex-wrap items-center gap-1.5">
+                    <span className="min-w-[68px] text-xs font-semibold text-ink-700">{label}</span>
+                    <span className="text-xs text-ink-600">
+                      {[t!.font, t!.size_pt ? `${t!.size_pt}pt` : null]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </span>
+                    {t!.color_hex && <Swatch hex={t!.color_hex} />}
+                    {t!.bold && <Tag>bold</Tag>}
+                    {t!.alignment && <Tag>{t!.alignment}</Tag>}
+                  </li>
+                ))}
+            </ul>
+          </RuleBlock>
+        )}
+
         {/* Headings */}
         {headings.length > 0 && (
           <RuleBlock icon={<HeadingIcon className="h-3.5 w-3.5" />} title="Headings">
@@ -576,6 +609,35 @@ function Tag({ children }: { children: ReactNode }) {
     <span className="rounded-full bg-ink-100 px-1.5 py-0.5 text-[10px] font-semibold text-ink-600">
       {children}
     </span>
+  );
+}
+
+/* ── Recognised-structure stats (result view) ─────────────────────────────── */
+
+function StructureStats({ structure }: { structure: RecognisedStructure }) {
+  const stats: { label: string; value: number }[] = [
+    { label: "Headings", value: structure.headings ?? 0 },
+    { label: "List items", value: structure.list_items ?? 0 },
+    { label: "Tables", value: structure.tables ?? 0 },
+  ];
+  if (!stats.some((s) => s.value > 0)) return null;
+  return (
+    <div className="mt-1 w-full">
+      <p className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-ink-400">
+        Understood your document
+      </p>
+      <div className="grid grid-cols-3 gap-2">
+        {stats.map((s) => (
+          <div
+            key={s.label}
+            className="rounded-lg bg-ink-50/70 px-2 py-2 text-center ring-1 ring-inset ring-ink-100"
+          >
+            <div className="text-lg font-bold text-ink-800">{s.value}</div>
+            <div className="text-[11px] text-ink-500">{s.label}</div>
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }
 

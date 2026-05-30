@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api.v1.errors import register_error_handlers
-from app.api.v1.routes import chat, documents, domains, flows, projects, utils
+from app.api.v1.routes import chat, documents, domains, exports, flows, projects, utils
 from app.core.config import get_settings
 from app.core.db import create_all
 from app.core.logging import get_logger
@@ -73,7 +73,7 @@ def create_app() -> FastAPI:
     )
 
     register_error_handlers(app)
-    for module in (projects, documents, flows, chat, domains, utils):
+    for module in (projects, documents, flows, exports, chat, domains, utils):
         app.include_router(module.router)
 
     @app.get("/healthz", tags=["System"])

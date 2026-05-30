@@ -204,6 +204,7 @@ async def get_run(run_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
         traces=st.get("traces") or [], rendered_docx_uri=st.get("rendered_docx_uri"),
         rendered_pdf_uri=st.get("rendered_pdf_uri"), warnings=st.get("warnings") or [],
         error=run.error, artifacts=[ArtifactRead.model_validate(a) for a in arts],
+        style_interpretation=st.get("style_interpretation"),
     )
 
 

@@ -167,6 +167,27 @@ class RunDetail(BaseModel):
     warnings: list[str] = Field(default_factory=list)
     error: Optional[str] = None
     artifacts: list[ArtifactRead] = Field(default_factory=list)
+    # Flow 2: what the style source was detected as + the structure recognised
+    # in the content (headings/lists/tables) + the applied spec.
+    style_interpretation: Optional[dict] = None
+
+
+class ExportItem(BaseModel):
+    """One downloadable deliverable offered for a finished run."""
+    id: str
+    category: str                 # document | formatting | data | report
+    label: str
+    description: str
+    format: str                   # docx | pdf | json
+    filename: str
+    available: bool = True
+    reason: Optional[str] = None  # why it can't be produced (e.g. no LibreOffice)
+    artifact_id: Optional[str] = None  # when it maps to an existing stored artifact
+    size_bytes: Optional[int] = None
+
+
+class ExportManifest(BaseModel):
+    exports: list[ExportItem] = Field(default_factory=list)
 
 
 class ReviewDecisionItem(BaseModel):

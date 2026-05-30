@@ -163,11 +163,38 @@ class DocumentApplier:
             self._current_index = idx
             self._process_element(element)
 
-        # 4) Save to stream
+        # 4) Tidy stray blank paragraphs so regenerated docs never show
+        #    stacked empty lines / weird gaps.
+        self._collapse_blank_paragraphs()
+
+        # 5) Save to stream
         stream = io.BytesIO()
         self.doc.save(stream)
         stream.seek(0)
         return stream
+
+    def _collapse_blank_paragraphs(self) -> None:
+        """Collapse runs of 2+ empty body paragraphs to a single spacer and drop
+        trailing blanks. A paragraph that carries list numbering is never blank."""
+        prev_blank = False
+        paras = list(self.doc.paragraphs)
+        for p in paras:
+            has_num = p._p.find(".//" + qn("w:numPr")) is not None
+            is_blank = not (p.text or "").strip() and not has_num
+            if is_blank and prev_blank:
+                try:
+                    p._p.getparent().remove(p._p)
+                except Exception:
+                    pass
+                continue
+            prev_blank = is_blank
+        # Drop a single trailing blank paragraph.
+        tail = list(self.doc.paragraphs)
+        if tail and not (tail[-1].text or "").strip() and tail[-1]._p.find(".//" + qn("w:numPr")) is None:
+            try:
+                tail[-1]._p.getparent().remove(tail[-1]._p)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------
     # List-group annotation
@@ -393,9 +420,10 @@ class DocumentApplier:
                     self._apply_run_style(run, text_run.style_ref, text_run.inline_style)
                     emitted_text = True
 
-        # Empty list items would render as just the bullet/number, which
-        # looks broken — drop the paragraph if there's nothing in it.
-        if not emitted_text and not style_name:
+        # Empty list items render as just a stray bullet/number, which looks
+        # broken — always drop the paragraph (and its numPr) when it has no
+        # text, regardless of whether a native list style was applied.
+        if not emitted_text:
             try:
                 para._p.getparent().remove(para._p)
             except Exception:
@@ -856,6 +884,16 @@ class DocumentApplier:
 
         if ps.widow_control is not None:
             pf.widow_control = ps.widow_control
+
+        # Tab stops (previously parsed but never applied).
+        if ps.tab_stops:
+            try:
+                pf.tab_stops.clear_all()
+                for pos in ps.tab_stops:
+                    if pos is not None:
+                        pf.tab_stops.add_tab_stop(Inches(float(pos)))
+            except Exception:
+                pass
 
     def _apply_run_style(
         self,

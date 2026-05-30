@@ -20,13 +20,41 @@ from __future__ import annotations
 
 import base64
 import io
+import re
 from copy import deepcopy
 from typing import Optional
 
 from docx import Document
+from docx.oxml.ns import qn
+from docx.shared import Inches
 from docx.text.paragraph import Paragraph
 
 from app.schemas.document_model import HeadingSlot, TemplateFingerprint
+
+
+# Markdown-ish list markers the rewriter emits so structure survives regeneration.
+_BULLET_MD = re.compile(r"^(\s*)[-*•◦▪‣]\s+(.*\S)\s*$")
+_NUM_MD = re.compile(r"^(\s*)\(?\s*(?:\d{1,3}|[ivxlcdmIVXLCDM]+|[a-zA-Z])\s*[.)\]]\s+(.*\S)\s*$")
+
+
+def _classify_md_line(raw: str) -> tuple[str, int, str]:
+    """Classify one rewritten line as ('bullet'|'numbered'|'body', level, text)."""
+    indent = len(raw) - len(raw.lstrip(" "))
+    level = min(indent // 2, 3)
+    m = _BULLET_MD.match(raw)
+    if m:
+        return "bullet", level, m.group(2).strip()
+    m = _NUM_MD.match(raw)
+    if m:
+        return "numbered", level, m.group(2).strip()
+    return "body", 0, raw.strip()
+
+
+def _remove_numpr(p: Paragraph) -> None:
+    pPr = p._p.find(qn("w:pPr"))
+    if pPr is not None:
+        for np in pPr.findall(qn("w:numPr")):
+            pPr.remove(np)
 
 
 # ---------------------------------------------------------------------------
@@ -92,9 +120,12 @@ def _render_via_heading_walk(
     rewritten: dict[str, str],
     tables: dict[str, list[list[str]]],
 ) -> bytes:
+    from app.services.style.structure_apply import _NumberingManager
+
     doc = Document(io.BytesIO(template_bytes))
     slots = fingerprint.heading_hierarchy
     slot_by_title = {s.title.strip(): s for s in slots}
+    numbering = _NumberingManager(doc)
 
     body_paragraphs = list(doc.paragraphs)
     heading_indices: list[tuple[int, HeadingSlot]] = []
@@ -113,66 +144,107 @@ def _render_via_heading_walk(
         new_text = rewritten.get(slot.slot_id, "")
         if not new_text:
             continue
-        _replace_body_paragraphs(body_paragraphs[idx + 1 : next_idx], new_text)
+        _replace_body_paragraphs(
+            body_paragraphs[idx + 1 : next_idx], new_text, doc, numbering, group_base=n + 1
+        )
 
     out = io.BytesIO()
     doc.save(out)
     return out.getvalue()
 
 
-def _replace_body_paragraphs(paragraphs: list[Paragraph], new_text: str) -> None:
-    """Replace the text of ``paragraphs`` (between two headings) with new_text.
+def _replace_body_paragraphs(
+    paragraphs: list[Paragraph],
+    new_text: str,
+    doc,
+    numbering,
+    *,
+    group_base: int,
+) -> None:
+    """Replace the body paragraphs between two headings with ``new_text``,
+    reconstructing real bullet/numbered lists from markdown-style markers.
 
-    Strategy:
-      - Wipe runs from every body paragraph in the range, leaving each
-        paragraph's style intact.
-      - Write the new content into the first paragraph, splitting on
-        newlines. If the new text has more lines than there are body
-        paragraphs available, append additional paragraphs cloned from the
-        last one to preserve the style.
+    The previous implementation dumped newline-split lines into the template's
+    body paragraphs and left leftover (often bullet-styled) paragraphs *empty* —
+    the source of the "empty bullets / blank gaps" the user reported. This
+    version rebuilds the range cleanly: one paragraph per non-empty line, lists
+    get real numbering, and no empty paragraphs survive.
     """
     if not paragraphs:
         return
 
-    lines = [ln.strip() for ln in (new_text or "").split("\n") if ln.strip()]
-    if not lines:
-        lines = [""]
+    items = [_classify_md_line(ln) for ln in (new_text or "").split("\n") if ln.strip()]
 
-    # Clear runs in the target paragraphs
-    for p in paragraphs:
-        for r in list(p.runs):
-            r.text = ""
-        # Drop any extra runs by zeroing — python-docx doesn't easily allow
-        # full removal, but blanking is sufficient because we re-write text.
-
-    # Anchor paragraph gets the first line (preserve its first run's style).
     anchor = paragraphs[0]
-    if anchor.runs:
-        anchor.runs[0].text = lines[0]
-    else:
-        anchor.add_run(lines[0])
+    try:
+        body_style = anchor.style
+    except Exception:
+        body_style = None
 
-    # Remaining lines → re-use available body paragraphs, then clone the
-    # anchor for any overflow lines.
-    used = 1
-    for line in lines[1:]:
-        if used < len(paragraphs):
-            target = paragraphs[used]
-            if target.runs:
-                target.runs[0].text = line
-            else:
-                target.add_run(line)
-            used += 1
+    # Drop every template paragraph in the range except the anchor (we clone the
+    # anchor for new paragraphs so the body style is preserved).
+    for p in paragraphs[1:]:
+        try:
+            p._p.getparent().remove(p._p)
+        except Exception:
+            pass
+    for r in list(anchor.runs):
+        r._r.getparent().remove(r._r)
+    _remove_numpr(anchor)
+
+    if not items:
+        return  # leave a single empty anchor as a spacer
+
+    # Number groups: each contiguous numbered run gets its own group so it
+    # restarts at 1; bullets share one (their number is irrelevant).
+    group_ids: list[Optional[int]] = []
+    counter = 0
+    prev_kind = None
+    for kind, _lvl, _txt in items:
+        if kind == "numbered":
+            if prev_kind != "numbered":
+                counter += 1
+            group_ids.append(group_base * 1000 + counter)
+        elif kind == "bullet":
+            group_ids.append(group_base * 1000)
+        else:
+            group_ids.append(None)
+        prev_kind = kind
+
+    cur = anchor
+    for i, (kind, level, text) in enumerate(items):
+        if i == 0:
+            p = anchor
         else:
             new_p = deepcopy(anchor._p)
-            anchor._p.addnext(new_p)
-            anchor = Paragraph(new_p, anchor._parent)
-            for r in list(anchor.runs):
-                r.text = ""
-            if anchor.runs:
-                anchor.runs[0].text = line
-            else:
-                anchor.add_run(line)
+            cur._p.addnext(new_p)
+            p = Paragraph(new_p, anchor._parent)
+            for r in list(p.runs):
+                r._r.getparent().remove(r._r)
+            _remove_numpr(p)
+        _write_body_line(p, kind, level, text, doc, numbering, group_ids[i], body_style)
+        cur = p
+
+
+def _write_body_line(p, kind, level, text, doc, numbering, group_id, body_style) -> None:
+    if kind in ("bullet", "numbered"):
+        try:
+            p.style = doc.styles["List Paragraph"]
+        except KeyError:
+            if body_style is not None:
+                p.style = body_style
+        if numbering is not None and numbering.available():
+            numbering.attach(p, "bullet" if kind == "bullet" else "numbered", level, group_id or 0)
+        pf = p.paragraph_format
+        pf.left_indent = Inches(0.25 + level * 0.25)
+        pf.first_line_indent = Inches(-0.25)
+    elif body_style is not None:
+        try:
+            p.style = body_style
+        except Exception:
+            pass
+    if text:
+        p.add_run(text)
 
 
 # ---------------------------------------------------------------------------
@@ -196,6 +268,7 @@ def _render_synthesized(
         DocumentContent,
         DocumentMetadata,
         ElementType,
+        ListType,
         TextRun,
     )
 
@@ -209,12 +282,24 @@ def _render_synthesized(
             )
         )
         text = rewritten.get(slot.slot_id, "")
-        for para in (text or "").split("\n"):
-            if para.strip():
+        for raw in (text or "").split("\n"):
+            if not raw.strip():
+                continue
+            kind, level, body = _classify_md_line(raw)
+            if kind in ("bullet", "numbered"):
+                elements.append(
+                    ContentElement(
+                        type=ElementType.LIST_ITEM,
+                        content=[TextRun(text=body)],
+                        list_type=ListType.BULLET if kind == "bullet" else ListType.NUMBERED,
+                        list_level=level,
+                    )
+                )
+            else:
                 elements.append(
                     ContentElement(
                         type=ElementType.PARAGRAPH,
-                        content=[TextRun(text=para.strip())],
+                        content=[TextRun(text=body)],
                     )
                 )
 

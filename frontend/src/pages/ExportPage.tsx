@@ -1,70 +1,20 @@
 import { useEffect } from "react";
 import { Link } from "react-router-dom";
 import { WizardLayout } from "@/components/wizard/WizardLayout";
-import { ArtifactDownloads } from "@/components/wizard/ArtifactDownloads";
+import { ExportCatalog } from "@/components/wizard/ExportCatalog";
 import { RunProgress } from "@/components/wizard/RunProgress";
 import { NeedsSourcePanel, ErrorPanel } from "@/components/wizard/States";
-import {
-  CheckCircleIcon,
-  DownloadIcon,
-  FileTextIcon,
-  ShieldCheckIcon,
-} from "@/components/icons/Icons";
+import { CheckCircleIcon, DownloadIcon, FileTextIcon } from "@/components/icons/Icons";
 import { useDocument } from "@/context/DocumentContext";
 import { useRun } from "@/lib/useRun";
 import { pathForStep } from "@/lib/stepRouting";
-import type { RunDetail } from "@/types/api";
-
-function buildComplianceReport(run: RunDetail, filename: string): string {
-  const score =
-    run.compliance_score != null ? `${Math.round(run.compliance_score * 100)}%` : "n/a";
-  const lines: string[] = [
-    `Compliance Report`,
-    `=================`,
-    ``,
-    `Document: ${filename}`,
-    `Domain:   ${run.domain_id ?? "—"}`,
-    `Score:    ${score}`,
-    ``,
-  ];
-  if (run.coverage) {
-    lines.push(
-      `Coverage`,
-      `--------`,
-      `Required sections: ${run.coverage.required_total ?? 0}`,
-      `Filled:            ${run.coverage.filled?.length ?? 0}`,
-      `Missing:           ${run.coverage.missing?.length ?? 0}`,
-      ``
-    );
-  }
-  lines.push(`Findings (${run.flags.length})`, `--------`);
-  if (run.flags.length === 0) {
-    lines.push(`No issues found.`);
-  } else {
-    run.flags.forEach((f, i) =>
-      lines.push(`${i + 1}. [${f.kind}] ${f.slot_id}: ${f.note}`)
-    );
-  }
-  return lines.join("\n");
-}
-
-function downloadText(text: string, filename: string) {
-  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
-}
 
 /**
  * Export page — the terminal step for every workflow.
  *
- * Surfaces the finished run: rendered documents to download (regenerate /
- * style), or a downloadable findings report (compliance check).
+ * Surfaces the finished run as a backend-driven export hub: the document in
+ * Word or PDF, its styling & formatting details, the extracted content, and
+ * any change / compliance report the run produced.
  */
 export function ExportPage() {
   const { source, runId, markComplete, setCurrentStep } = useDocument();
@@ -129,7 +79,6 @@ export function ExportPage() {
     );
   }
 
-  const isComplianceCheck = run.flow === "compliance" && run.artifacts.length === 0;
   const changeCount = run.diff.length;
   const score =
     run.compliance_score != null ? `${Math.round(run.compliance_score * 100)}%` : null;
@@ -138,53 +87,25 @@ export function ExportPage() {
     <WizardLayout
       activeKey="export"
       title="Export"
-      subtitle="Your file is ready. Download the result below, or continue to Chat to refine it further."
+      subtitle="Your results are ready. Download them in the format you need — or continue to Chat to refine further."
     >
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        {/* Output / download */}
+        {/* Download hub */}
         <div className="lg:col-span-2">
           <div className="nf-card p-6">
-            <header className="mb-4 flex items-center gap-3">
+            <header className="mb-5 flex items-center gap-3">
               <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 ring-1 ring-inset ring-emerald-100">
                 <CheckCircleIcon className="h-6 w-6" />
               </span>
               <div>
                 <h2 className="text-base font-bold text-ink-800">Ready to download</h2>
                 <p className="text-[13px] text-ink-500">
-                  {isComplianceCheck
-                    ? "Export the compliance findings as a report."
-                    : "Your rendered document is ready."}
+                  Word or PDF, the styling &amp; formatting, the extracted content, and more.
                 </p>
               </div>
             </header>
 
-            {isComplianceCheck ? (
-              <button
-                type="button"
-                onClick={() =>
-                  downloadText(
-                    buildComplianceReport(run, source.filename),
-                    `compliance-report-${source.filename.replace(/\.[^.]+$/, "")}.txt`
-                  )
-                }
-                className="flex w-full items-center gap-3 rounded-lg border border-ink-100 bg-white px-4 py-3 text-left transition-colors hover:bg-ink-50"
-              >
-                <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-brand-50 text-brand-500 ring-1 ring-inset ring-brand-100">
-                  <ShieldCheckIcon className="h-5 w-5" />
-                </span>
-                <span className="min-w-0 flex-1">
-                  <span className="block text-sm font-semibold text-ink-800">
-                    Compliance report
-                  </span>
-                  <span className="block text-[12px] text-ink-500">
-                    {run.flags.length} findings · score {score ?? "n/a"}
-                  </span>
-                </span>
-                <DownloadIcon className="h-4 w-4 text-ink-400" />
-              </button>
-            ) : (
-              <ArtifactDownloads run={run} />
-            )}
+            <ExportCatalog runId={run.id} />
           </div>
         </div>
 

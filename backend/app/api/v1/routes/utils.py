@@ -68,7 +68,7 @@ async def style_transfer_ep(
     normalize_fonts: bool = Form(True),
     promote_headings: bool = Form(True),
 ):
-    from app.services.style.style_engine import transfer_style
+    from app.services.style.style_engine import transfer_style_smart
 
     style_bytes = await style_source.read()
     content_bytes = await content_source.read()
@@ -76,14 +76,15 @@ async def style_transfer_ep(
         raise BadRequestError("content_source must be a .docx")
 
     def _do():
-        return transfer_style(
+        return transfer_style_smart(
             content_bytes,
             content_source.filename or "content.docx",
             style_bytes,
             style_source.filename or "style",
+            mode="auto",
             normalize_fonts=normalize_fonts,
             promote_headings=promote_headings,
-        )
+        ).docx_bytes
 
     out = await run_sync(_do)
     return StreamingResponse(

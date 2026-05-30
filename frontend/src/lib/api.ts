@@ -13,6 +13,8 @@ import type {
   DocumentContent,
   DocumentStyling,
   DomainRead,
+  ExportItem,
+  ExportManifest,
   ProjectDetail,
   ProjectRead,
   RegenerateRequest,
@@ -272,6 +274,48 @@ function triggerDownload(url: string, filename?: string) {
   document.body.appendChild(a);
   a.click();
   a.remove();
+}
+
+/* ── exports (download hub) ─────────────────────────────────────────────── */
+
+/** List every deliverable the backend can produce for a finished run. */
+export function getExports(runId: string): Promise<ExportManifest> {
+  return request<ExportManifest>(`/flows/${runId}/exports`);
+}
+
+/**
+ * Download one export. Deliverables backed by a stored artifact use the
+ * presign-capable artifact path; the rest are generated + streamed on demand.
+ */
+export async function downloadExport(
+  runId: string,
+  item: ExportItem
+): Promise<void> {
+  if (item.artifact_id) {
+    return downloadArtifact(item.artifact_id, item.filename);
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}/flows/${runId}/exports/${item.id}`, {
+      headers: { Accept: "*/*" },
+    });
+  } catch (e) {
+    throw new ApiError(0, `Download error: ${(e as Error).message}`);
+  }
+  if (!res.ok) {
+    let detail = `Download failed (${res.status})`;
+    try {
+      const body = await res.json();
+      detail = body?.detail ?? detail;
+    } catch {
+      /* non-JSON error body */
+    }
+    throw new ApiError(res.status, detail);
+  }
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  triggerDownload(objUrl, item.filename);
+  setTimeout(() => URL.revokeObjectURL(objUrl), 10_000);
 }
 
 /* ── chat ──────────────────────────────────────────────────────────────── */
