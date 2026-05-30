@@ -17,6 +17,7 @@ import {
 import { useDocument } from "@/context/DocumentContext";
 import { useRun } from "@/lib/useRun";
 import { pathForStep } from "@/lib/stepRouting";
+import { sectionChanged } from "@/lib/docBlocks";
 
 /**
  * Result page (formerly "Generate").
@@ -145,8 +146,11 @@ export function GeneratePage() {
 
   // ── Done — show the comparison view ──────────────────────────────
 
-  const changeCount = run.diff.length;
-  const hasChanges = changeCount > 0;
+  const sectionCount = run.diff.length;
+  const changeCount = run.diff.filter((d) =>
+    sectionChanged(d.original, d.proposed)
+  ).length;
+  const hasContent = sectionCount > 0;
 
   return (
     <WizardLayout
@@ -253,7 +257,7 @@ export function GeneratePage() {
               className="flex-1 overflow-auto"
               style={{ maxHeight: expandedPanel ? "70vh" : "65vh" }}
             >
-              {hasChanges ? (
+              {hasContent ? (
                 <DocumentRenderer
                   diffs={run.diff}
                   mode="original"
@@ -272,7 +276,7 @@ export function GeneratePage() {
             {/* Panel footer */}
             <div className="border-t border-ink-100 bg-ink-50/30 px-4 py-2 flex items-center justify-between">
               <span className="text-[11px] text-ink-500">
-                {changeCount} section{changeCount !== 1 ? "s" : ""}
+                {sectionCount} section{sectionCount !== 1 ? "s" : ""}
               </span>
               {showHighlights && (
                 <div className="flex items-center gap-1.5">
@@ -335,7 +339,7 @@ export function GeneratePage() {
               className="flex-1 overflow-auto"
               style={{ maxHeight: expandedPanel ? "70vh" : "65vh" }}
             >
-              {hasChanges ? (
+              {hasContent ? (
                 <DocumentRenderer
                   diffs={run.diff}
                   mode="proposed"
@@ -357,7 +361,7 @@ export function GeneratePage() {
             {/* Panel footer */}
             <div className="border-t border-ink-100 bg-ink-50/30 px-4 py-2 flex items-center justify-between">
               <span className="text-[11px] text-ink-500">
-                {changeCount} section{changeCount !== 1 ? "s" : ""}
+                {sectionCount} section{sectionCount !== 1 ? "s" : ""}
               </span>
               {showHighlights && (
                 <div className="flex items-center gap-1.5">

@@ -33,6 +33,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
 
+from app.services.formatting.text_safe import xml_safe
 from app.services.style import style_engine as SE
 from app.services.style.structure_recognizer import (
     BODY,
@@ -365,7 +366,7 @@ def _build_table(doc, anchor_p_el, rows: list[list[str]], has_header: bool,
     for ri, row in enumerate(rows):
         for ci in range(n_cols):
             cell = table.cell(ri, ci)
-            cell.text = row[ci] if ci < len(row) else ""
+            cell.text = xml_safe(row[ci]) if ci < len(row) else ""
     anchor_p_el.addprevious(table._tbl)  # …then moved to the right place.
     _style_table(table, has_header, spec, warnings)
     # A blank paragraph after the table keeps adjacent tables from merging and
@@ -459,7 +460,7 @@ def _write_hf(part, left: str, right: str, hf, *, page_field: bool,
         pass
 
     def styled_run(text: str):
-        run = para.add_run(text or "")
+        run = para.add_run(xml_safe(text or ""))
         _set_run_look(run, font=hf.font or "Arial", size_pt=hf.size_pt or 9,
                       color_hex=hf.color_hex or "666666")
         return run

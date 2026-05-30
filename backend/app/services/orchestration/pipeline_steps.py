@@ -109,6 +109,7 @@ def build_rewritten_bodies(
     draft: DraftStructure,
     mapping: SectionMapping,
     domain: DomainProfile,
+    doc_context: Optional[str] = None,
 ) -> tuple[dict[str, str], dict[str, list[str]]]:
     """For every slot, produce the rewritten body text and source citations."""
     rewritten: dict[str, str] = {}
@@ -130,7 +131,9 @@ def build_rewritten_bodies(
             if m.action == MappingAction.FILL:
                 rewritten[slot.slot_id] = source_text
             else:
-                rewritten[slot.slot_id] = rewrite_section(slot, source_text, domain.glossary)
+                rewritten[slot.slot_id] = rewrite_section(
+                    slot, source_text, domain.glossary, doc_context
+                )
             sources[slot.slot_id] = (
                 [f"draft#section-{section.index}"] if section else []
             )

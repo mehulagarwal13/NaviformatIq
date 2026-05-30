@@ -5,6 +5,7 @@ import {
   getOriginalHighlights,
   getProposedHighlights,
 } from "@/lib/diffUtils";
+import { alignBlocks, blockText, parseBlocks, type Block } from "@/lib/docBlocks";
 
 /* ── Types ──────────────────────────────────────────────────────────── */
 
@@ -19,120 +20,35 @@ interface DocumentRendererProps {
   filename?: string;
 }
 
-/* ── Helpers ────────────────────────────────────────────────────────── */
-
-/**
- * Detect a markdown-style heading (# H1, ## H2, etc.) or ALL-CAPS
- * short lines that look like headings.
- */
-function detectHeadingLevel(line: string): number | null {
-  const hashMatch = line.match(/^(#{1,6})\s/);
-  if (hashMatch) return hashMatch[1].length;
-  // All-caps short line with no trailing period → probably a heading
-  if (
-    line.length > 0 &&
-    line.length < 80 &&
-    line === line.toUpperCase() &&
-    !line.endsWith(".")
-  ) {
-    return 2;
-  }
-  return null;
-}
-
-/**
- * Parse a text block into structural "paragraphs" — headings, list items,
- * table-like rows, and body paragraphs. This gives the formatted view its
- * document-like feel.
- */
-type Block =
-  | { kind: "heading"; level: number; text: string }
-  | { kind: "paragraph"; text: string }
-  | { kind: "list-item"; text: string; marker: string }
-  | { kind: "table-row"; cells: string[] }
-  | { kind: "empty" };
-
-function parseBlocks(text: string): Block[] {
-  const lines = text.split("\n");
-  const blocks: Block[] = [];
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      blocks.push({ kind: "empty" });
-      continue;
-    }
-
-    // Heading detection
-    const hLevel = detectHeadingLevel(trimmed);
-    if (hLevel) {
-      blocks.push({
-        kind: "heading",
-        level: hLevel,
-        text: trimmed.replace(/^#{1,6}\s*/, ""),
-      });
-      continue;
-    }
-
-    // List items: "- item", "* item", "1. item", "• item"
-    const listMatch = trimmed.match(
-      /^(\d+\.|[-*•])\s+(.*)/
-    );
-    if (listMatch) {
-      blocks.push({
-        kind: "list-item",
-        marker: listMatch[1],
-        text: listMatch[2],
-      });
-      continue;
-    }
-
-    // Table rows: | col1 | col2 | col3 |
-    if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
-      const cells = trimmed
-        .slice(1, -1)
-        .split("|")
-        .map((c) => c.trim());
-      // Skip divider rows like |---|---|
-      if (!cells.every((c) => /^[-:]+$/.test(c))) {
-        blocks.push({ kind: "table-row", cells });
-        continue;
-      }
-    }
-
-    // Default: paragraph
-    blocks.push({ kind: "paragraph", text: trimmed });
-  }
-
-  return blocks;
-}
-
 /* ── Highlight rendering ────────────────────────────────────────────── */
 
+/**
+ * Render a block's text with word-level highlights computed against its
+ * ALIGNED counterpart (not the whole section), so only real changes light up.
+ */
 function HighlightedText({
-  original,
-  proposed,
+  self,
+  counterpart,
   mode,
   showHighlights,
 }: {
-  original: string;
-  proposed: string;
+  self: string;
+  counterpart: string;
   mode: "original" | "proposed";
   showHighlights: boolean;
 }) {
   const spans = useMemo(() => {
     if (!showHighlights) return null;
+    const original = mode === "original" ? self : counterpart;
+    const proposed = mode === "original" ? counterpart : self;
     const ops = computeWordDiff(original, proposed);
     return mode === "original"
       ? getOriginalHighlights(ops)
       : getProposedHighlights(ops);
-  }, [original, proposed, mode, showHighlights]);
-
-  const text = mode === "original" ? original : proposed;
+  }, [self, counterpart, mode, showHighlights]);
 
   if (!showHighlights || !spans) {
-    return <>{text}</>;
+    return <>{self}</>;
   }
 
   return (
@@ -158,141 +74,149 @@ function HighlightedText({
 
 /* ── Section renderer ───────────────────────────────────────────────── */
 
-function FormattedSection({
+export function SectionDiffView({
   diff,
   mode,
   showHighlights,
+  showTitle = true,
 }: {
   diff: ReviewDiff;
   mode: "original" | "proposed";
   showHighlights: boolean;
+  showTitle?: boolean;
 }) {
+  const origBlocks = useMemo(() => parseBlocks(diff.original), [diff.original]);
+  const propBlocks = useMemo(() => parseBlocks(diff.proposed), [diff.proposed]);
+  const { aToB, bToA } = useMemo(
+    () => alignBlocks(origBlocks, propBlocks),
+    [origBlocks, propBlocks]
+  );
+
+  const blocks = mode === "original" ? origBlocks : propBlocks;
   const text = mode === "original" ? diff.original : diff.proposed;
-  const blocks = useMemo(() => parseBlocks(text), [text]);
+
+  // Text of the aligned counterpart block (for per-block highlighting).
+  const counterpartText = (i: number): string => {
+    const cp = mode === "original" ? aToB[i] : bToA[i];
+    if (cp == null) return "";
+    const arr = mode === "original" ? propBlocks : origBlocks;
+    return blockText(arr[cp]);
+  };
 
   if (!text || text.trim() === "") {
     return (
-      <div className="px-6 py-4">
-        <p className="italic text-ink-400 text-sm">(empty section)</p>
+      <div className={showTitle ? "px-6 py-4" : "py-1"}>
+        {showTitle && (
+          <h3 className="text-base font-bold text-ink-800" style={SERIF}>
+            {diff.title || diff.slot_id}
+          </h3>
+        )}
+        <p className="mt-1 italic text-ink-400 text-sm">(empty section)</p>
       </div>
     );
   }
 
   return (
-    <div className="px-6 py-3">
+    <div className={showTitle ? "px-6 py-3" : ""}>
       {/* Section title */}
-      <div className="mb-3 pb-2 border-b border-ink-100">
-        <h3
-          className="text-base font-bold text-ink-800"
-          style={{ fontFamily: "'Times New Roman', 'Georgia', serif" }}
-        >
-          {diff.title || diff.slot_id}
-        </h3>
-      </div>
+      {showTitle && (
+        <div className="mb-3 pb-2 border-b border-ink-100">
+          <h3 className="text-base font-bold text-ink-800" style={SERIF}>
+            {diff.title || diff.slot_id}
+          </h3>
+        </div>
+      )}
 
       {/* Formatted content */}
-      <div
-        className="space-y-2 leading-relaxed"
-        style={{ fontFamily: "'Times New Roman', 'Georgia', serif" }}
-      >
-        {blocks.map((block, i) => {
-          if (block.kind === "empty") {
-            return <div key={i} className="h-2" />;
-          }
-
-          if (block.kind === "heading") {
-            const Tag = `h${Math.min(block.level + 1, 6)}` as keyof JSX.IntrinsicElements;
-            const sizes: Record<number, string> = {
-              1: "text-[18px] font-bold mt-4 mb-1",
-              2: "text-[16px] font-bold mt-3 mb-1",
-              3: "text-[14px] font-semibold mt-2 mb-1",
-              4: "text-[13px] font-semibold mt-2 mb-0.5",
-              5: "text-[12px] font-semibold mt-1",
-              6: "text-[11px] font-semibold mt-1 uppercase tracking-wider",
-            };
-            return (
-              <Tag key={i} className={`text-ink-900 ${sizes[block.level] ?? sizes[3]}`}>
-                <HighlightedText
-                  original={getBlockText(diff.original, i)}
-                  proposed={getBlockText(diff.proposed, i)}
-                  mode={mode}
-                  showHighlights={showHighlights}
-                />
-              </Tag>
-            );
-          }
-
-          if (block.kind === "list-item") {
-            const isNumbered = /^\d+\./.test(block.marker);
-            return (
-              <div key={i} className="flex gap-2 pl-4 text-[13px] text-ink-700">
-                <span className="shrink-0 text-ink-400 select-none w-5 text-right">
-                  {isNumbered ? block.marker : "•"}
-                </span>
-                <span>
-                  <HighlightedText
-                    original={getBlockText(diff.original, i)}
-                    proposed={getBlockText(diff.proposed, i)}
-                    mode={mode}
-                    showHighlights={showHighlights}
-                  />
-                </span>
-              </div>
-            );
-          }
-
-          if (block.kind === "table-row") {
-            return (
-              <div
-                key={i}
-                className="grid gap-0 border border-ink-200 rounded"
-                style={{
-                  gridTemplateColumns: `repeat(${block.cells.length}, 1fr)`,
-                }}
-              >
-                {block.cells.map((cell, ci) => (
-                  <div
-                    key={ci}
-                    className="px-2 py-1.5 text-[12px] text-ink-700 border-r border-ink-100 last:border-r-0 bg-ink-50/30"
-                  >
-                    {cell}
-                  </div>
-                ))}
-              </div>
-            );
-          }
-
-          // paragraph
-          return (
-            <p key={i} className="text-[13px] text-ink-700 leading-[1.75]">
-              <HighlightedText
-                original={diff.original}
-                proposed={diff.proposed}
-                mode={mode}
-                showHighlights={showHighlights}
-              />
-            </p>
-          );
-        })}
+      <div className="space-y-1.5 leading-relaxed" style={SERIF}>
+        {blocks.map((block, i) => (
+          <BlockView
+            key={i}
+            block={block}
+            self={blockText(block)}
+            counterpart={counterpartText(i)}
+            mode={mode}
+            showHighlights={showHighlights}
+          />
+        ))}
       </div>
     </div>
   );
 }
 
-/**
- * Get the text of a specific block index from a full text.
- * Falls back to the full text if the block index is out of range.
- */
-function getBlockText(fullText: string, blockIndex: number): string {
-  const blocks = parseBlocks(fullText);
-  if (blockIndex >= 0 && blockIndex < blocks.length) {
-    const b = blocks[blockIndex];
-    if (b.kind === "heading") return b.text;
-    if (b.kind === "paragraph") return b.text;
-    if (b.kind === "list-item") return b.text;
-    if (b.kind === "table-row") return b.cells.join(" | ");
+const SERIF = { fontFamily: "'Times New Roman', 'Georgia', serif" } as const;
+
+const HEADING_SIZES: Record<number, string> = {
+  1: "text-[18px] font-bold mt-4 mb-1",
+  2: "text-[16px] font-bold mt-3 mb-1",
+  3: "text-[14px] font-semibold mt-2 mb-1",
+  4: "text-[13px] font-semibold mt-2 mb-0.5",
+  5: "text-[12px] font-semibold mt-1",
+  6: "text-[11px] font-semibold mt-1 uppercase tracking-wider",
+};
+
+function BlockView({
+  block,
+  self,
+  counterpart,
+  mode,
+  showHighlights,
+}: {
+  block: Block;
+  self: string;
+  counterpart: string;
+  mode: "original" | "proposed";
+  showHighlights: boolean;
+}) {
+  const hl = (
+    <HighlightedText
+      self={self}
+      counterpart={counterpart}
+      mode={mode}
+      showHighlights={showHighlights}
+    />
+  );
+
+  if (block.kind === "empty") return <div className="h-2" />;
+
+  if (block.kind === "heading") {
+    const Tag = `h${Math.min(block.level + 1, 6)}` as keyof JSX.IntrinsicElements;
+    return <Tag className={`text-ink-900 ${HEADING_SIZES[block.level] ?? HEADING_SIZES[3]}`}>{hl}</Tag>;
   }
-  return fullText;
+
+  if (block.kind === "list-item") {
+    return (
+      <div
+        className="flex gap-2 text-[13px] text-ink-700"
+        style={{ paddingLeft: `${1 + block.level * 1.25}rem` }}
+      >
+        <span className="shrink-0 text-ink-400 select-none w-5 text-right">
+          {block.ordered ? block.marker : "•"}
+        </span>
+        <span className="flex-1">{hl}</span>
+      </div>
+    );
+  }
+
+  if (block.kind === "table-row") {
+    return (
+      <div
+        className="grid gap-0 overflow-hidden rounded border border-ink-200"
+        style={{ gridTemplateColumns: `repeat(${block.cells.length}, 1fr)` }}
+      >
+        {block.cells.map((cell, ci) => (
+          <div
+            key={ci}
+            className="border-r border-ink-100 bg-ink-50/30 px-2 py-1.5 text-[12px] text-ink-700 last:border-r-0"
+          >
+            {cell}
+          </div>
+        ))}
+      </div>
+    );
+  }
+
+  return <p className="text-[13px] text-ink-700 leading-[1.75]">{hl}</p>;
 }
 
 /* ── Main document renderer ─────────────────────────────────────────── */
@@ -305,20 +229,16 @@ export function DocumentRenderer({
 }: DocumentRendererProps) {
   return (
     <div className="bg-white min-h-[600px]">
-      {/* Document header — simulates a document page */}
       {filename && (
         <div className="px-6 pt-5 pb-3 border-b border-ink-100">
           <div className="flex items-center gap-2">
             <div
               className="w-1 h-6 rounded-full"
-              style={{
-                backgroundColor:
-                  mode === "original" ? "#051D60" : "#059669",
-              }}
+              style={{ backgroundColor: mode === "original" ? "#051D60" : "#059669" }}
             />
             <h2
               className="text-sm font-bold text-ink-800 uppercase tracking-wide"
-              style={{ fontFamily: "'Times New Roman', 'Georgia', serif" }}
+              style={SERIF}
             >
               {filename}
             </h2>
@@ -326,17 +246,14 @@ export function DocumentRenderer({
         </div>
       )}
 
-      {/* Document body — each section rendered with formatting */}
       <div className="divide-y divide-ink-100/60">
         {diffs.length === 0 ? (
           <div className="flex items-center justify-center py-20">
-            <p className="text-sm text-ink-400 italic">
-              No content changes to display
-            </p>
+            <p className="text-sm text-ink-400 italic">No content changes to display</p>
           </div>
         ) : (
           diffs.map((diff) => (
-            <FormattedSection
+            <SectionDiffView
               key={diff.slot_id}
               diff={diff}
               mode={mode}
@@ -346,13 +263,10 @@ export function DocumentRenderer({
         )}
       </div>
 
-      {/* Document footer */}
       <div className="px-6 py-3 border-t border-ink-100 mt-4">
         <p className="text-[11px] text-ink-400 text-center">
           {diffs.length} section{diffs.length !== 1 ? "s" : ""}
-          {mode === "original"
-            ? " — Original Document"
-            : " — Updated Document"}
+          {mode === "original" ? " — Original Document" : " — Updated Document"}
         </p>
       </div>
     </div>

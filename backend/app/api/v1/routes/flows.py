@@ -70,6 +70,7 @@ async def start_regenerate(
         "template_file_uri": tpl_uri, "draft_file_uri": draft_uri,
         "domain_id": body.domain_id, "output_format": body.output_format,
         "user_suggestions": body.user_suggestions,
+        "version_bump": body.version_bump,
         "status": "pending", "warnings": [], "traces": [],
     }
     background.add_task(execute_run, str(run.id), "regenerate", state)
@@ -205,6 +206,7 @@ async def get_run(run_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
         rendered_pdf_uri=st.get("rendered_pdf_uri"), warnings=st.get("warnings") or [],
         error=run.error, artifacts=[ArtifactRead.model_validate(a) for a in arts],
         style_interpretation=st.get("style_interpretation"),
+        doc_profile=st.get("doc_profile"), field_updates=st.get("field_updates"),
     )
 
 

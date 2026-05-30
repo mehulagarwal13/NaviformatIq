@@ -167,6 +167,29 @@ export interface RunDetail {
   artifacts: ArtifactRead[];
   /** Flow 2: detected style-source kind, applied spec, and recognised structure. */
   style_interpretation?: StyleInterpretation | null;
+  /** Flow 1: document profile (type/tone/summary). */
+  doc_profile?: DocProfile | null;
+  /** Flow 1: auto field-updates applied (version/date replacements + revision row). */
+  field_updates?: FieldUpdates | null;
+}
+
+/** Flow 1 document profile + detected/updated fields. */
+export interface DocProfile {
+  doc_type?: string;
+  summary?: string;
+  tone?: string;
+  document_number?: string | null;
+  version?: string | null;
+  new_version?: string | null;
+  effective_date?: string | null;
+  new_date?: string | null;
+  has_revision_table?: boolean;
+  author?: string | null;
+}
+
+export interface FieldUpdates {
+  replacements?: { label: string; find: string; replace: string }[];
+  revision?: { header: string[]; row: string[] } | null;
 }
 
 /** Counts from the structure-recognition pass over the content document. */
@@ -198,6 +221,12 @@ export interface ReviewDecisionItem {
   accepted?: boolean | null;
   reviewer_edit?: string | null;
   proposed?: string | null;
+  /** Rename the section heading. */
+  title?: string | null;
+  /** Heading level (1-9) for a new section. */
+  level?: number | null;
+  /** True when this is a brand-new section to insert. */
+  is_new?: boolean | null;
 }
 
 /** A single SSE event emitted while a run streams. */
@@ -217,6 +246,8 @@ export interface RunEvent {
 
 /* ── start-flow request bodies ─────────────────────────────────────────── */
 
+export type VersionBump = "minor" | "major" | "none";
+
 export interface RegenerateRequest {
   draft_document_id?: string;
   draft_artifact_id?: string;
@@ -225,6 +256,8 @@ export interface RegenerateRequest {
   user_suggestions?: string | null;
   domain_id?: string | null;
   output_format?: string;
+  /** How to auto-bump the version on this generation. */
+  version_bump?: VersionBump;
 }
 
 /** How the uploaded style template should be interpreted. */

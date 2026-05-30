@@ -65,17 +65,62 @@ def render_template(
     fingerprint: TemplateFingerprint,
     rewritten: dict[str, str],
     tables: Optional[dict[str, list[list[str]]]] = None,
+    edits: Optional[dict] = None,
+    field_updates: Optional[dict] = None,
 ) -> bytes:
-    """Render the template using ``rewritten`` (slot_id → body text)."""
+    """Render the template using ``rewritten`` (slot_id → body text).
+
+    ``edits`` carries reviewer structural changes (all optional):
+      - ``titles``       : {slot_id -> new heading text} (rename a heading)
+      - ``removed``      : [slot_id, …]                   (drop heading + body)
+      - ``new_sections`` : [{after_slot_id, title, level, text}, …]  (insert)
+    """
+    from app.services.formatting.text_safe import normalize_list_markers, xml_safe
+
+    # Scrub XML-illegal control characters (Word soft breaks, stray LLM bytes)
+    # and normalise odd bullet markers BEFORE the text touches the document —
+    # otherwise a single bad byte crashes the whole render or flattens a list.
+    rewritten = {k: xml_safe(normalize_list_markers(v)) for k, v in (rewritten or {}).items()}
+    if tables:
+        tables = {
+            k: [[xml_safe(c) for c in row] for row in grid]
+            for k, grid in tables.items()
+        }
+    edits = _sanitize_edits(edits)
     if not fingerprint.template_b64:
         # PDF-sourced template or callers stripped the bytes — fall back to
         # a brand-new doc that simulates the structure as best we can.
-        return _render_synthesized(fingerprint, rewritten, tables or {})
+        return _render_synthesized(fingerprint, rewritten, tables or {}, edits)
 
     raw = base64.b64decode(fingerprint.template_b64)
     if _has_jinja_markers(fingerprint):
         return _render_via_docxtpl(raw, fingerprint, rewritten, tables or {})
-    return _render_via_heading_walk(raw, fingerprint, rewritten, tables or {})
+    return _render_via_heading_walk(raw, fingerprint, rewritten, tables or {}, edits, field_updates)
+
+
+def _sanitize_edits(edits: Optional[dict]) -> dict:
+    """Normalise + XML-scrub the reviewer edit structure."""
+    from app.services.formatting.text_safe import xml_safe
+
+    base = {"titles": {}, "removed": [], "new_sections": []}
+    if not edits:
+        return base
+    base["titles"] = {
+        str(k): xml_safe(v) for k, v in (edits.get("titles") or {}).items() if v
+    }
+    base["removed"] = [str(s) for s in (edits.get("removed") or [])]
+    for ns in edits.get("new_sections") or []:
+        try:
+            level = int(ns.get("level") or 1)
+        except (TypeError, ValueError):
+            level = 1
+        base["new_sections"].append({
+            "after_slot_id": ns.get("after_slot_id"),
+            "title": xml_safe(ns.get("title") or "New Section"),
+            "level": max(1, min(level, 9)),
+            "text": xml_safe(ns.get("text") or ""),
+        })
+    return base
 
 
 # ---------------------------------------------------------------------------
@@ -119,8 +164,14 @@ def _render_via_heading_walk(
     fingerprint: TemplateFingerprint,
     rewritten: dict[str, str],
     tables: dict[str, list[list[str]]],
+    edits: Optional[dict] = None,
+    field_updates: Optional[dict] = None,
 ) -> bytes:
     from app.services.style.structure_apply import _NumberingManager
+
+    edits = edits or {"titles": {}, "removed": [], "new_sections": []}
+    titles: dict[str, str] = edits.get("titles") or {}
+    removed: set[str] = set(edits.get("removed") or [])
 
     doc = Document(io.BytesIO(template_bytes))
     slots = fingerprint.heading_hierarchy
@@ -134,23 +185,141 @@ def _render_via_heading_walk(
         if text in slot_by_title:
             heading_indices.append((idx, slot_by_title[text]))
 
-    # Pair each heading with the index of the next heading (or end-of-doc)
+    # Stable heading-element refs + the kept order, for inserting new sections.
+    slot_heading_el: dict[str, object] = {}
+    kept_order: list[str] = []
+
     for n, (idx, slot) in enumerate(heading_indices):
         next_idx = (
             heading_indices[n + 1][0]
             if n + 1 < len(heading_indices)
             else len(body_paragraphs)
         )
+        heading_para = body_paragraphs[idx]
+        body = body_paragraphs[idx + 1 : next_idx]
+        slot_heading_el[slot.slot_id] = heading_para._p
+
+        # Reviewer removed this whole section → delete the heading AND its body.
+        if slot.slot_id in removed:
+            for p in [heading_para, *body]:
+                try:
+                    p._p.getparent().remove(p._p)
+                except Exception:
+                    pass
+            continue
+
+        kept_order.append(slot.slot_id)
+
+        # Reviewer renamed the heading → rewrite its text, preserving the style.
+        new_title = titles.get(slot.slot_id)
+        if new_title and new_title.strip():
+            _set_heading_text(heading_para, new_title.strip())
+
         new_text = rewritten.get(slot.slot_id, "")
         if not new_text:
             continue
-        _replace_body_paragraphs(
-            body_paragraphs[idx + 1 : next_idx], new_text, doc, numbering, group_base=n + 1
+        _replace_body_paragraphs(body, new_text, doc, numbering, group_base=n + 1)
+
+    # Insert reviewer-added sections after the section they were placed under.
+    for j, ns in enumerate(edits.get("new_sections") or []):
+        after = ns.get("after_slot_id")
+        anchor_el = None
+        if after in kept_order:
+            pos = kept_order.index(after)
+            nxt = kept_order[pos + 1] if pos + 1 < len(kept_order) else None
+            anchor_el = slot_heading_el.get(nxt) if nxt else None
+        _insert_section(
+            doc, anchor_el, ns["title"], ns["level"], ns["text"], numbering,
+            group_base=900 + j,
         )
+
+    # Auto field-updates (version bump, date, revision-history row).
+    _apply_field_updates(doc, field_updates)
 
     out = io.BytesIO()
     doc.save(out)
     return out.getvalue()
+
+
+def _set_paragraph_text(p: Paragraph, text: str) -> None:
+    """Replace a paragraph's text in place, preserving its first run's style."""
+    runs = list(p.runs)
+    if runs:
+        runs[0].text = text
+        for r in runs[1:]:
+            r.text = ""
+    else:
+        p.add_run(text)
+
+
+def _apply_field_updates(doc, field_updates: Optional[dict]) -> None:
+    """Apply version/date find-replacements and append a revision-history row."""
+    if not field_updates:
+        return
+    from app.services.formatting.text_safe import xml_safe
+
+    reps = field_updates.get("replacements") or []
+
+    def _apply_to(paragraphs) -> None:
+        for p in paragraphs:
+            txt = p.text or ""
+            new = txt
+            for r in reps:
+                find, rep = r.get("find"), r.get("replace")
+                if find and rep is not None and find in new:
+                    new = new.replace(find, rep)
+            if new != txt:
+                _set_paragraph_text(p, xml_safe(new))
+
+    if reps:
+        _apply_to(doc.paragraphs)
+        for t in doc.tables:
+            for row in t.rows:
+                for cell in row.cells:
+                    _apply_to(cell.paragraphs)
+
+    rev = field_updates.get("revision")
+    if rev and rev.get("row"):
+        _append_revision_row(doc, rev.get("row"))
+
+
+def _append_revision_row(doc, row: list[str]) -> None:
+    """Append ``row`` to the document's revision-history table (matched by its
+    header), styling the new cells to match the table body."""
+    from app.services.formatting.text_safe import xml_safe
+
+    target = None
+    for t in doc.tables:
+        if not t.rows:
+            continue
+        header = " ".join((c.text or "").strip().lower() for c in t.rows[0].cells)
+        if "version" in header and "date" in header and any(
+            k in header for k in ("change", "summary", "description", "author")
+        ):
+            target = t
+            break
+    if target is None:
+        return
+    try:
+        new_cells = target.add_row().cells
+        # Mirror the font/size of the last existing data row's first cell.
+        ref_run = None
+        if len(target.rows) >= 3:
+            for para in target.rows[-2].cells[0].paragraphs:
+                if para.runs:
+                    ref_run = para.runs[0]
+                    break
+        for i in range(min(len(new_cells), len(row))):
+            new_cells[i].text = xml_safe(str(row[i]))
+            if ref_run is not None:
+                for para in new_cells[i].paragraphs:
+                    for run in para.runs:
+                        if ref_run.font.name:
+                            run.font.name = ref_run.font.name
+                        if ref_run.font.size:
+                            run.font.size = ref_run.font.size
+    except Exception:
+        pass
 
 
 def _replace_body_paragraphs(
@@ -195,21 +364,7 @@ def _replace_body_paragraphs(
     if not items:
         return  # leave a single empty anchor as a spacer
 
-    # Number groups: each contiguous numbered run gets its own group so it
-    # restarts at 1; bullets share one (their number is irrelevant).
-    group_ids: list[Optional[int]] = []
-    counter = 0
-    prev_kind = None
-    for kind, _lvl, _txt in items:
-        if kind == "numbered":
-            if prev_kind != "numbered":
-                counter += 1
-            group_ids.append(group_base * 1000 + counter)
-        elif kind == "bullet":
-            group_ids.append(group_base * 1000)
-        else:
-            group_ids.append(None)
-        prev_kind = kind
+    group_ids = _group_ids(items, group_base)
 
     cur = anchor
     for i, (kind, level, text) in enumerate(items):
@@ -247,6 +402,76 @@ def _write_body_line(p, kind, level, text, doc, numbering, group_id, body_style)
         p.add_run(text)
 
 
+def _group_ids(items, group_base: int) -> list[Optional[int]]:
+    """Assign list-numbering group ids: each contiguous numbered run gets its
+    own group (so it restarts at 1); bullets share one (their number is unused)."""
+    out: list[Optional[int]] = []
+    counter = 0
+    prev = None
+    for kind, _lvl, _txt in items:
+        if kind == "numbered":
+            if prev != "numbered":
+                counter += 1
+            out.append(group_base * 1000 + counter)
+        elif kind == "bullet":
+            out.append(group_base * 1000)
+        else:
+            out.append(None)
+        prev = kind
+    return out
+
+
+def _set_heading_text(heading_para: Paragraph, title: str) -> None:
+    """Rewrite a heading's text in place, preserving its run/paragraph style."""
+    runs = list(heading_para.runs)
+    if runs:
+        runs[0].text = title
+        for r in runs[1:]:
+            r.text = ""
+    else:
+        heading_para.add_run(title)
+
+
+def _heading_style_name(doc, level: int) -> Optional[str]:
+    """The best available 'Heading N' style name for a new section heading."""
+    level = max(1, min(level, 9))
+    for name in (f"Heading {level}", "Heading 1", "Heading 2"):
+        try:
+            doc.styles[name]
+            return name
+        except KeyError:
+            continue
+    return None
+
+
+def _insert_section(doc, anchor_el, title: str, level: int, text: str, numbering, *, group_base: int) -> None:
+    """Insert a brand-new section (heading + list-aware body). If ``anchor_el``
+    is given the section is placed immediately before it; otherwise appended."""
+    style_name = _heading_style_name(doc, level)
+    created = []
+
+    heading = doc.add_paragraph(title or "New Section")
+    if style_name:
+        try:
+            heading.style = doc.styles[style_name]
+        except KeyError:
+            pass
+    created.append(heading._p)
+
+    items = [_classify_md_line(ln) for ln in (text or "").split("\n") if ln.strip()]
+    group_ids = _group_ids(items, group_base)
+    for i, (kind, lvl, body) in enumerate(items):
+        bp = doc.add_paragraph()
+        _write_body_line(bp, kind, lvl, body, doc, numbering, group_ids[i], None)
+        created.append(bp._p)
+
+    # doc.add_paragraph appends at the end (before sectPr) in order. When an
+    # anchor is supplied, relocate the new paragraphs to sit just before it.
+    if anchor_el is not None:
+        for el in created:
+            anchor_el.addprevious(el)
+
+
 # ---------------------------------------------------------------------------
 # Fallback for PDF-sourced templates (no .docx bytes available)
 # ---------------------------------------------------------------------------
@@ -255,12 +480,14 @@ def _render_synthesized(
     fingerprint: TemplateFingerprint,
     rewritten: dict[str, str],
     tables: dict[str, list[list[str]]],
+    edits: Optional[dict] = None,
 ) -> bytes:
     """Last-resort rendering: build a new .docx from scratch.
 
     Style fidelity is necessarily limited — the source template was a PDF or
     its bytes were stripped — so we reuse the existing apply_styling path,
-    which produces a reasonable Word document.
+    which produces a reasonable Word document. Reviewer edits (renames,
+    removals, new sections) are honoured here too.
     """
     from app.services.formatting.formater_apply import apply_styling
     from app.schemas.document_model import (
@@ -272,36 +499,60 @@ def _render_synthesized(
         TextRun,
     )
 
-    elements: list[ContentElement] = []
-    for slot in fingerprint.heading_hierarchy:
-        elements.append(
-            ContentElement(
-                type=ElementType.HEADING,
-                level=slot.level,
-                content=[TextRun(text=slot.title)],
-            )
-        )
-        text = rewritten.get(slot.slot_id, "")
+    edits = edits or {"titles": {}, "removed": [], "new_sections": []}
+    titles = edits.get("titles") or {}
+    removed = set(edits.get("removed") or [])
+
+    def _body_elements(text: str) -> list[ContentElement]:
+        out: list[ContentElement] = []
         for raw in (text or "").split("\n"):
             if not raw.strip():
                 continue
             kind, level, body = _classify_md_line(raw)
             if kind in ("bullet", "numbered"):
-                elements.append(
-                    ContentElement(
-                        type=ElementType.LIST_ITEM,
-                        content=[TextRun(text=body)],
-                        list_type=ListType.BULLET if kind == "bullet" else ListType.NUMBERED,
-                        list_level=level,
-                    )
-                )
+                out.append(ContentElement(
+                    type=ElementType.LIST_ITEM,
+                    content=[TextRun(text=body)],
+                    list_type=ListType.BULLET if kind == "bullet" else ListType.NUMBERED,
+                    list_level=level,
+                ))
             else:
-                elements.append(
-                    ContentElement(
-                        type=ElementType.PARAGRAPH,
-                        content=[TextRun(text=body)],
-                    )
-                )
+                out.append(ContentElement(
+                    type=ElementType.PARAGRAPH, content=[TextRun(text=body)]
+                ))
+        return out
+
+    # New sections, grouped by the slot they should follow.
+    new_after: dict[Optional[str], list[dict]] = {}
+    for ns in edits.get("new_sections") or []:
+        new_after.setdefault(ns.get("after_slot_id"), []).append(ns)
+
+    def _new_section_elements(ns: dict) -> list[ContentElement]:
+        els = [ContentElement(
+            type=ElementType.HEADING, level=int(ns.get("level") or 1),
+            content=[TextRun(text=ns.get("title") or "New Section")],
+        )]
+        els.extend(_body_elements(ns.get("text") or ""))
+        return els
+
+    elements: list[ContentElement] = []
+    for slot in fingerprint.heading_hierarchy:
+        if slot.slot_id in removed:
+            continue
+        elements.append(ContentElement(
+            type=ElementType.HEADING,
+            level=slot.level,
+            content=[TextRun(text=titles.get(slot.slot_id) or slot.title)],
+        ))
+        elements.extend(_body_elements(rewritten.get(slot.slot_id, "")))
+        for ns in new_after.get(slot.slot_id, []):
+            elements.extend(_new_section_elements(ns))
+    # Any new sections with no (or an unknown) anchor go at the end.
+    placed = {id(ns) for lst in new_after.values() for ns in lst
+              if ns.get("after_slot_id") in {s.slot_id for s in fingerprint.heading_hierarchy}}
+    for ns in edits.get("new_sections") or []:
+        if id(ns) not in placed:
+            elements.extend(_new_section_elements(ns))
 
     content = DocumentContent(
         metadata=DocumentMetadata(

@@ -102,6 +102,8 @@ class RegenerateRequest(BaseModel):
     user_suggestions: Optional[str] = None
     domain_id: Optional[str] = None
     output_format: str = "docx"
+    # How to auto-bump the version on this new generation: minor | major | none.
+    version_bump: str = "minor"
 
 
 class StyleRequest(BaseModel):
@@ -170,6 +172,10 @@ class RunDetail(BaseModel):
     # Flow 2: what the style source was detected as + the structure recognised
     # in the content (headings/lists/tables) + the applied spec.
     style_interpretation: Optional[dict] = None
+    # Flow 1: document profile (type/tone/summary) + the auto field-updates
+    # (version bump, date, revision row) applied to the new version.
+    doc_profile: Optional[dict] = None
+    field_updates: Optional[dict] = None
 
 
 class ExportItem(BaseModel):
@@ -195,6 +201,10 @@ class ReviewDecisionItem(BaseModel):
     accepted: Optional[bool] = None
     reviewer_edit: Optional[str] = None
     proposed: Optional[str] = None
+    # Structural edits from the manual review screen.
+    title: Optional[str] = None       # rename the section heading
+    level: Optional[int] = None       # heading level for a new section
+    is_new: Optional[bool] = None     # this is a brand-new section to insert
 
 
 class ResumeRequest(BaseModel):

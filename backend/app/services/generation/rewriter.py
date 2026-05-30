@@ -41,8 +41,12 @@ def rewrite_section(
     slot: HeadingSlot,
     draft_text: str,
     glossary: Optional[dict[str, str]] = None,
+    doc_context: Optional[str] = None,
 ) -> str:
-    """Rewrite ``draft_text`` to fit ``slot``. Returns text only."""
+    """Rewrite ``draft_text`` to fit ``slot``. Returns text only.
+
+    ``doc_context`` (document type / tone / summary) lets the model match the
+    document's voice instead of guessing a generic tone."""
     glossary = glossary or {}
     if not draft_text or not draft_text.strip():
         return ""
@@ -58,12 +62,13 @@ def rewrite_section(
     )
 
     user_msg = (
-        f"Target section title: {slot.title}\n"
+        (f"Document context: {doc_context}\n\n" if doc_context else "")
+        + f"Target section title: {slot.title}\n"
         f"Expected keywords: {', '.join(slot.expected_keywords)}\n"
         f"{glossary_block}\n\n"
         f"Draft source text:\n---\n{draft_text.strip()}\n---\n\n"
-        f"Rewrite the source as the body of '{slot.title}'. Keep all facts. "
-        f"Aim for a clear, professional tone."
+        f"Rewrite the source as the body of '{slot.title}'. Keep all facts and "
+        f"match the document's established tone and terminology."
     )
 
     out = chat_text(_REWRITE_SYSTEM, user_msg, temperature=0.25, max_tokens=900)

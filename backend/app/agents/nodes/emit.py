@@ -29,6 +29,51 @@ def _apply_hitl(rewritten: dict[str, str], feedback: list[dict] | None) -> dict[
     return out
 
 
+def _plan_from_feedback(
+    rewritten: dict[str, str], feedback: list[dict] | None
+) -> tuple[dict[str, str], dict]:
+    """Turn reviewer decisions into (body text per slot, structural edits).
+
+    Decisions may carry: ``accepted`` (False → remove the whole section),
+    ``reviewer_edit`` (the final body text), ``title`` (rename the heading),
+    and ``is_new`` + ``level`` (insert a brand-new section after the previous
+    kept section)."""
+    rewritten = dict(rewritten)
+    titles: dict[str, str] = {}
+    removed: list[str] = []
+    new_sections: list[dict] = []
+    if not feedback:
+        return rewritten, {"titles": titles, "removed": removed, "new_sections": new_sections}
+
+    last_kept: str | None = None
+    for d in feedback:
+        sid = d.get("slot_id")
+        if not sid:
+            continue
+        if d.get("is_new"):
+            body = d.get("reviewer_edit")
+            if body is None:
+                body = d.get("proposed") or ""
+            new_sections.append({
+                "after_slot_id": last_kept,
+                "title": d.get("title") or "New Section",
+                "level": d.get("level") or 1,
+                "text": body,
+            })
+            continue
+        if d.get("accepted") is False:
+            removed.append(sid)
+            continue
+        if d.get("reviewer_edit") is not None:
+            rewritten[sid] = d["reviewer_edit"]
+        elif d.get("proposed") is not None:
+            rewritten[sid] = d["proposed"]
+        if d.get("title"):
+            titles[sid] = d["title"]
+        last_kept = sid
+    return rewritten, {"titles": titles, "removed": removed, "new_sections": new_sections}
+
+
 async def docx_writer_node(state: dict[str, Any]) -> dict[str, Any]:
     from app.schemas.document_model import TemplateFingerprint
     from app.services.formatting.template_emitter import render_template
@@ -39,10 +84,13 @@ async def docx_writer_node(state: dict[str, Any]) -> dict[str, Any]:
         tpl_bytes = await run_sync(load_bytes, tpl_uri)
         fp.template_b64 = base64.b64encode(tpl_bytes).decode("ascii")
 
-    rewritten = _apply_hitl(dict(state.get("rewritten") or {}), state.get("hitl_feedback"))
+    rewritten, edits = _plan_from_feedback(
+        dict(state.get("rewritten") or {}), state.get("hitl_feedback")
+    )
+    field_updates = state.get("field_updates")
     warnings = list(state.get("warnings") or [])
 
-    docx_bytes = await run_sync(render_template, fp, rewritten, {})
+    docx_bytes = await run_sync(render_template, fp, rewritten, {}, edits, field_updates)
 
     out_format = state.get("output_format", "docx")
     pdf_bytes = None

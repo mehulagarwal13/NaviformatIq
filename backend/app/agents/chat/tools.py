@@ -97,6 +97,26 @@ def summarize_document(uri: str) -> dict[str, Any]:
     return {"summary": summary or "(LLM unavailable)"}
 
 
+def profile_document(uri: str) -> dict[str, Any]:
+    """High-level profile: document type, tone, summary, version + key fields."""
+    from app.services.generation.doc_profile import build_profile_and_updates
+    from app.services.orchestration.pipeline_steps import structure_draft
+
+    draft = structure_draft(_load(uri), filename_from_uri(uri, "doc"))
+    p = build_profile_and_updates(draft, version_bump="minor")["profile"]
+    return {
+        "doc_type": p.get("doc_type"),
+        "tone": p.get("tone"),
+        "summary": p.get("summary"),
+        "document_number": p.get("document_number"),
+        "current_version": p.get("version"),
+        "next_version_if_bumped": p.get("new_version"),
+        "effective_date": p.get("effective_date"),
+        "has_revision_history": p.get("has_revision_table"),
+        "author": p.get("author"),
+    }
+
+
 def diff_documents(uri_a: str, uri_b: str) -> dict[str, Any]:
     from app.services.orchestration.pipeline_steps import structure_draft
 
@@ -143,6 +163,7 @@ def retrieve_domain_context(domain_id: str, query: str) -> dict[str, Any]:
 
 
 TOOLS: dict[str, Callable[..., dict]] = {
+    "profile_document": profile_document,
     "describe_formatting": describe_formatting,
     "get_content_structure": get_content_structure,
     "get_styling_json": get_styling_json,
@@ -154,6 +175,7 @@ TOOLS: dict[str, Callable[..., dict]] = {
 }
 
 TOOL_SPECS = [
+    {"name": "profile_document", "args": ["uri"], "desc": "Document type, tone, summary, current/next version, doc number, author — the high-level picture. Use this first for 'what is this document / what version' questions."},
     {"name": "describe_formatting", "args": ["uri"], "desc": "Fonts, sizes, margins, page setup, style counts for a document."},
     {"name": "get_content_structure", "args": ["uri"], "desc": "Heading hierarchy / section outline of a document."},
     {"name": "get_styling_json", "args": ["uri"], "desc": "Export a document's full styling as a downloadable JSON artifact."},

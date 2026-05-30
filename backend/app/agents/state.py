@@ -28,9 +28,14 @@ class DocuMorphState(TypedDict, total=False):
     style_source_mode: str          # F2: auto | guideline | example
     style_interpretation: dict | None  # F2: what the style source was detected as + applied
     user_suggestions: str | None    # F1 free-text change requests
+    version_bump: str               # F1: minor | major | none
 
     template_format: str | None
     draft_format: str | None
+
+    # ── F1 document profile + auto field-updates ──
+    doc_profile: dict | None        # type / tone / summary / detected fields
+    field_updates: dict | None      # version/date replacements + revision row
 
     # ── parsed (document_model schemas as dicts) ──
     fingerprint: dict | None

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { WizardLayout } from "@/components/wizard/WizardLayout";
 import { NeedsSourcePanel } from "@/components/wizard/States";
 import {
@@ -10,6 +10,7 @@ import {
 } from "@/components/icons/Icons";
 import { useDocument } from "@/context/DocumentContext";
 import { createChatSession, postChatMessage, ApiError } from "@/lib/api";
+import { parseBlocks } from "@/lib/docBlocks";
 
 interface ChatMessage {
   id: string;
@@ -20,17 +21,85 @@ interface ChatMessage {
 }
 
 const SUGGESTED_PROMPTS = [
+  "What type of document is this, and what version?",
   "Summarize this document.",
-  "What are the key sections?",
-  "List any compliance or formatting concerns.",
-  "What does the methodology section say?",
+  "What formatting does it use — fonts, margins, headings?",
+  "What would change if I generate a new version?",
 ];
+
+/** Friendly labels for the tool steps the agent reports. */
+const TOOL_LABELS: Record<string, string> = {
+  profile_document: "Profiled document",
+  describe_formatting: "Read formatting",
+  get_content_structure: "Read structure",
+  get_styling_json: "Exported styling",
+  summarize_document: "Summarized content",
+  diff_documents: "Compared versions",
+  apply_styling_to_content: "Applied styling",
+  transfer_style_between_docs: "Transferred style",
+  retrieve_domain_context: "Searched references",
+};
 
 function stepLabel(step: Record<string, unknown>): string {
   const v = (step.tool ?? step.name ?? step.action ?? step.type) as
     | string
     | undefined;
-  return v ?? "step";
+  return (v && TOOL_LABELS[v]) || v || "step";
+}
+
+/* ── Markdown-lite rendering (bullets, numbers, **bold**, `code`) ─────────── */
+
+function renderInline(text: string): ReactNode[] {
+  const out: ReactNode[] = [];
+  const re = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+  let last = 0;
+  let m: RegExpExecArray | null;
+  let i = 0;
+  while ((m = re.exec(text)) !== null) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    const tok = m[0];
+    if (tok.startsWith("**")) out.push(<strong key={i++}>{tok.slice(2, -2)}</strong>);
+    else
+      out.push(
+        <code key={i++} className="rounded bg-ink-100 px-1 py-0.5 text-[12px]">
+          {tok.slice(1, -1)}
+        </code>
+      );
+    last = m.index + tok.length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
+}
+
+function MarkdownLite({ text }: { text: string }) {
+  const blocks = useMemo(() => parseBlocks(text), [text]);
+  return (
+    <div className="space-y-1.5">
+      {blocks.map((b, i) => {
+        if (b.kind === "empty") return <div key={i} className="h-1" />;
+        if (b.kind === "heading")
+          return (
+            <p key={i} className="text-[13.5px] font-bold">
+              {renderInline(b.text)}
+            </p>
+          );
+        if (b.kind === "list-item")
+          return (
+            <div key={i} className="flex gap-2 pl-1">
+              <span className="select-none text-ink-400">{b.ordered ? b.marker : "•"}</span>
+              <span>{renderInline(b.text)}</span>
+            </div>
+          );
+        if (b.kind === "table-row")
+          return (
+            <div key={i} className="text-[12.5px] text-ink-600">
+              {b.cells.join("  ·  ")}
+            </div>
+          );
+        return <p key={i}>{renderInline(b.text)}</p>;
+      })}
+    </div>
+  );
 }
 
 /**
@@ -250,15 +319,15 @@ function MessageBubble({ message }: { message: ChatMessage }) {
     <div className={`flex ${isUser ? "justify-end" : "justify-start"}`}>
       <div className={`max-w-[85%] ${isUser ? "items-end" : "items-start"}`}>
         <div
-          className={`whitespace-pre-wrap rounded-2xl px-4 py-2.5 text-[13.5px] leading-relaxed ${
+          className={`rounded-2xl px-4 py-2.5 text-[13.5px] leading-relaxed ${
             isUser
-              ? "bg-brand-500 text-white"
+              ? "whitespace-pre-wrap bg-brand-500 text-white"
               : message.error
-              ? "bg-rose-50 text-rose-700"
+              ? "whitespace-pre-wrap bg-rose-50 text-rose-700"
               : "bg-ink-50 text-ink-800"
           }`}
         >
-          {message.content}
+          {isUser || message.error ? message.content : <MarkdownLite text={message.content} />}
         </div>
         {message.steps && message.steps.length > 0 && (
           <div className="mt-1.5 flex flex-wrap gap-1.5">

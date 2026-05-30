@@ -1,28 +1,58 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { WizardLayout } from "@/components/wizard/WizardLayout";
 import { RunProgress } from "@/components/wizard/RunProgress";
 import { NeedsSourcePanel, ErrorPanel } from "@/components/wizard/States";
+import { SectionDiffView } from "@/components/wizard/DocumentRenderer";
 import {
   SparklesIcon,
   MagicWandIcon,
   CheckCircleIcon,
   RefreshIcon,
   ArrowRightIcon,
+  PencilIcon,
+  EyeIcon,
+  XIcon,
+  TrashIcon,
+  PlusCircleIcon,
+  ClockIcon,
+  InfoIcon,
 } from "@/components/icons/Icons";
 import { useDocument } from "@/context/DocumentContext";
 import { startRegenerate, resumeRun, ApiError } from "@/lib/api";
 import { useRun } from "@/lib/useRun";
 import { pathForStep } from "@/lib/stepRouting";
-import type { ReviewDiff } from "@/types/api";
+import { sectionChanged } from "@/lib/docBlocks";
+import type { DocProfile, FieldUpdates, ReviewDecisionItem, ReviewDiff, VersionBump } from "@/types/api";
+
+const BUMP_OPTIONS: { value: VersionBump; label: string; hint: string }[] = [
+  { value: "minor", label: "Minor", hint: "2.1 → 2.2" },
+  { value: "major", label: "Major", hint: "2.1 → 3.0" },
+  { value: "none", label: "Keep", hint: "no change" },
+];
+
+/** Per-section reviewer decision for an EXISTING template section. */
+interface Decision {
+  accepted: boolean; // false → the section is removed from the new version
+  text: string; // the final body text (AI proposal, or the reviewer's edit)
+  title: string; // the heading text (editable)
+}
+
+/** A brand-new section the reviewer adds. */
+interface NewSection {
+  id: string;
+  title: string;
+  level: number;
+  text: string;
+}
 
 /**
  * Page 3 (second-version flow) — Review.
  *
- * Starts the `regenerate` flow against the uploaded draft, streams the
- * agents' progress, then pauses at the human-in-the-loop diff so the user
- * can accept or edit each proposed section before the document is rendered
- * on the Generate step.
+ * Pauses at the human-in-the-loop gate. Each proposed section is shown as a
+ * formatted preview with the AI's changes highlighted; the reviewer can accept,
+ * edit (heading + body, add/remove bullets), or remove it, and can add entirely
+ * new sections. Every change is applied — with formatting — to the rendered doc.
  */
 export function ReviewPage() {
   const navigate = useNavigate();
@@ -31,16 +61,28 @@ export function ReviewPage() {
   const { run, events, status } = useRun(runId);
 
   const [suggestions, setSuggestions] = useState("");
+  const [versionBump, setVersionBump] = useState<VersionBump>("minor");
   const [starting, setStarting] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [edits, setEdits] = useState<Record<string, string>>({});
+  const [decisions, setDecisions] = useState<Record<string, Decision>>({});
+  const [editing, setEditing] = useState<string | null>(null);
+  const [newSections, setNewSections] = useState<NewSection[]>([]);
   const startedRef = useRef(false);
+  const newIdRef = useRef(0);
 
-  // Track current step for resume-on-reopen
   useEffect(() => {
     setCurrentStep("review");
   }, [setCurrentStep]);
+
+  const decisionFor = useCallback(
+    (d: ReviewDiff): Decision =>
+      decisions[d.slot_id] ?? { accepted: true, text: d.proposed, title: d.title || "" },
+    [decisions]
+  );
+  const setDecision = useCallback((slotId: string, patch: Partial<Decision>, base: Decision) => {
+    setDecisions((prev) => ({ ...prev, [slotId]: { ...base, ...patch } }));
+  }, []);
 
   const startRun = useCallback(async () => {
     if (!project || !source || startedRef.current) return;
@@ -52,6 +94,7 @@ export function ReviewPage() {
         draft_document_id: source.documentId,
         template_document_id: secondary?.documentId,
         user_suggestions: suggestions.trim() || null,
+        version_bump: versionBump,
       });
       setRunId(run_id);
     } catch (e) {
@@ -60,32 +103,56 @@ export function ReviewPage() {
     } finally {
       setStarting(false);
     }
-  }, [project, source, secondary, suggestions, setRunId]);
+  }, [project, source, secondary, suggestions, versionBump, setRunId]);
 
   const submitReview = useCallback(async () => {
     if (!runId || !run) return;
     setResuming(true);
     setError(null);
     try {
-      const decisions = run.diff.map((d) => ({
-        slot_id: d.slot_id,
-        accepted: true,
-        reviewer_edit: edits[d.slot_id] ?? d.proposed,
-      }));
-      await resumeRun(runId, decisions);
+      const existing: ReviewDecisionItem[] = run.diff.map((d) => {
+        const dec = decisions[d.slot_id] ?? { accepted: true, text: d.proposed, title: d.title || "" };
+        if (!dec.accepted) return { slot_id: d.slot_id, accepted: false };
+        return {
+          slot_id: d.slot_id,
+          accepted: true,
+          reviewer_edit: dec.text,
+          title: dec.title && dec.title !== d.title ? dec.title : undefined,
+        };
+      });
+      const added: ReviewDecisionItem[] = newSections
+        .filter((ns) => ns.title.trim() || ns.text.trim())
+        .map((ns) => ({
+          slot_id: ns.id,
+          is_new: true,
+          accepted: true,
+          title: ns.title.trim() || "New Section",
+          level: ns.level,
+          reviewer_edit: ns.text,
+        }));
+      await resumeRun(runId, [...existing, ...added]);
       markComplete("review");
       navigate(pathForStep("generate"));
     } catch (e) {
       setError(e instanceof ApiError ? e.message : (e as Error).message);
       setResuming(false);
     }
-  }, [runId, run, edits, markComplete, navigate]);
+  }, [runId, run, decisions, newSections, markComplete, navigate]);
 
   const restart = () => {
     startedRef.current = false;
     setRunId(null);
-    setEdits({});
+    setDecisions({});
+    setNewSections([]);
+    setEditing(null);
     setError(null);
+  };
+
+  const addNewSection = () => {
+    newIdRef.current += 1;
+    const id = `new_${newIdRef.current}`;
+    setNewSections((prev) => [...prev, { id, title: "", level: 1, text: "" }]);
+    setEditing(id);
   };
 
   if (!source) {
@@ -96,25 +163,30 @@ export function ReviewPage() {
     );
   }
 
+  const includedExisting = run
+    ? run.diff.filter((d) => (decisions[d.slot_id] ?? { accepted: true }).accepted).length
+    : 0;
+  const includedNew = newSections.filter((ns) => ns.title.trim() || ns.text.trim()).length;
+  const changedCount = run
+    ? run.diff.filter((d) => sectionChanged(d.original, d.proposed)).length
+    : 0;
+
   const primaryAction =
     status === "hitl"
       ? {
-          label: resuming ? "Generating…" : "Approve & generate",
+          label: resuming ? "Generating…" : `Approve & generate (${includedExisting + includedNew})`,
           onClick: submitReview,
           disabled: resuming,
         }
       : status === "done"
-      ? {
-          label: "View generated document",
-          onClick: () => navigate(pathForStep("generate")),
-        }
+      ? { label: "View generated document", onClick: () => navigate(pathForStep("generate")) }
       : { label: "Continue", onClick: () => {}, disabled: true };
 
   return (
     <WizardLayout
       activeKey="review"
       title="Review changes"
-      subtitle="The agents draft a revised version of your document. Approve or edit each proposed section before it's rendered."
+      subtitle="Accept, edit (headings & bullets), remove, or add sections. Every change is applied — with formatting — to the new version."
       primaryAction={primaryAction}
     >
       {/* Pre-run: collect optional guidance and kick off the flow. */}
@@ -126,13 +198,10 @@ export function ReviewPage() {
                 <MagicWandIcon className="h-6 w-6" />
               </span>
               <div>
-                <h2 className="text-base font-bold text-ink-800">
-                  Generate a revised version
-                </h2>
+                <h2 className="text-base font-bold text-ink-800">Generate a revised version</h2>
                 <p className="text-[13px] text-ink-500">
-                  We'll rewrite{" "}
-                  <span className="font-medium">{source.filename}</span> section
-                  by section, preserving its structure.
+                  We'll rewrite <span className="font-medium">{source.filename}</span> section by
+                  section, preserving its structure.
                 </p>
               </div>
             </header>
@@ -147,13 +216,40 @@ export function ReviewPage() {
               value={suggestions}
               onChange={(e) => setSuggestions(e.target.value)}
               rows={4}
-              placeholder="e.g. Tighten the executive summary, update the safety section to reflect the latest results, and use a more formal tone."
+              placeholder="e.g. Add a bullet to the Quality Assurance section about completing expiry checks on schedule, and tighten the executive summary."
               className="w-full resize-y rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm text-ink-800 placeholder:text-ink-400 focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100"
             />
-            {error && (
-              <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">
-                {error}
+
+            {/* Version bump selector */}
+            <div className="mt-4">
+              <p className="mb-1.5 text-[12px] font-semibold uppercase tracking-wider text-ink-500">
+                Version update
               </p>
+              <div className="flex flex-wrap gap-2">
+                {BUMP_OPTIONS.map((o) => (
+                  <button
+                    key={o.value}
+                    type="button"
+                    onClick={() => setVersionBump(o.value)}
+                    className={`flex-1 rounded-lg border px-3 py-2 text-left transition-colors ${
+                      versionBump === o.value
+                        ? "border-brand-400 bg-brand-50/60 ring-1 ring-inset ring-brand-100"
+                        : "border-ink-200 hover:border-ink-300"
+                    }`}
+                  >
+                    <span className="block text-[13px] font-semibold text-ink-800">{o.label}</span>
+                    <span className="block text-[11px] text-ink-500">{o.hint}</span>
+                  </button>
+                ))}
+              </div>
+              <p className="mt-1.5 text-[11.5px] text-ink-400">
+                We auto-bump the version, refresh the effective date, and add a revision-history
+                row — so you don't have to.
+              </p>
+            </div>
+
+            {error && (
+              <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</p>
             )}
             <button
               type="button"
@@ -217,48 +313,66 @@ export function ReviewPage() {
           <div className="flex flex-col gap-2 rounded-xl bg-brand-50/70 px-4 py-3 text-[13px] text-brand-800 ring-1 ring-inset ring-brand-100 sm:flex-row sm:items-center sm:justify-between">
             <span className="inline-flex items-center gap-2 font-semibold">
               <SparklesIcon className="h-4 w-4" />
-              {run.diff.length} proposed{" "}
-              {run.diff.length === 1 ? "change" : "changes"} ready for review
+              {changedCount > 0
+                ? `${changedCount} section${changedCount === 1 ? "" : "s"} changed by AI`
+                : "No AI changes — review, edit, and approve to render"}
             </span>
             <span className="text-brand-700/80">
-              Edit any section inline; your final text is what gets rendered.
+              {includedExisting + includedNew} section
+              {includedExisting + includedNew === 1 ? "" : "s"} will be included.
             </span>
           </div>
 
-          {run.diff.length === 0 ? (
-            <div className="nf-card p-6 text-center text-sm text-ink-500">
-              No section-level changes were proposed. You can proceed to render
-              the document as-is.
-            </div>
-          ) : (
-            <ul className="space-y-4">
-              {run.diff.map((d) => (
+          <DocumentInsights profile={run.doc_profile} fieldUpdates={run.field_updates} />
+
+          <ul className="space-y-4">
+            {run.diff.map((d) => {
+              const dec = decisionFor(d);
+              return (
                 <DiffCard
                   key={d.slot_id}
                   diff={d}
-                  value={edits[d.slot_id] ?? d.proposed}
-                  onChange={(v) =>
-                    setEdits((prev) => ({ ...prev, [d.slot_id]: v }))
-                  }
-                  onReset={() =>
-                    setEdits((prev) => {
-                      const next = { ...prev };
-                      delete next[d.slot_id];
-                      return next;
-                    })
-                  }
-                  onUseOriginal={() =>
-                    setEdits((prev) => ({ ...prev, [d.slot_id]: d.original }))
+                  decision={dec}
+                  isEditing={editing === d.slot_id}
+                  onEdit={(on) => setEditing(on ? d.slot_id : null)}
+                  onChangeText={(text) => setDecision(d.slot_id, { text }, dec)}
+                  onChangeTitle={(title) => setDecision(d.slot_id, { title }, dec)}
+                  onToggleAccept={() => setDecision(d.slot_id, { accepted: !dec.accepted }, dec)}
+                  onUseOriginal={() => setDecision(d.slot_id, { text: d.original }, dec)}
+                  onResetProposed={() =>
+                    setDecision(d.slot_id, { text: d.proposed, title: d.title || "" }, dec)
                   }
                 />
-              ))}
-            </ul>
-          )}
+              );
+            })}
+
+            {newSections.map((ns) => (
+              <NewSectionCard
+                key={ns.id}
+                section={ns}
+                onChange={(patch) =>
+                  setNewSections((prev) =>
+                    prev.map((s) => (s.id === ns.id ? { ...s, ...patch } : s))
+                  )
+                }
+                onRemove={() => {
+                  setNewSections((prev) => prev.filter((s) => s.id !== ns.id));
+                  if (editing === ns.id) setEditing(null);
+                }}
+              />
+            ))}
+          </ul>
+
+          <button
+            type="button"
+            onClick={addNewSection}
+            className="flex w-full items-center justify-center gap-2 rounded-xl border-2 border-dashed border-ink-200 py-3 text-[13px] font-semibold text-ink-500 transition-colors hover:border-brand-300 hover:text-brand-600"
+          >
+            <PlusCircleIcon className="h-4 w-4" /> Add a new section
+          </button>
 
           {error && (
-            <p className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">
-              {error}
-            </p>
+            <p className="rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</p>
           )}
         </div>
       )}
@@ -266,76 +380,235 @@ export function ReviewPage() {
   );
 }
 
+/* ── Document insights: profile + automatic field updates ─────────────── */
+
+function DocumentInsights({
+  profile,
+  fieldUpdates,
+}: {
+  profile?: DocProfile | null;
+  fieldUpdates?: FieldUpdates | null;
+}) {
+  const reps = fieldUpdates?.replacements ?? [];
+  const revision = fieldUpdates?.revision;
+  const hasUpdates = reps.length > 0 || !!revision;
+  if (!profile && !hasUpdates) return null;
+
+  return (
+    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+      {profile && (
+        <div className="nf-card p-4">
+          <header className="mb-2 flex items-center gap-2">
+            <InfoIcon className="h-4 w-4 text-brand-500" />
+            <h3 className="text-[13px] font-bold text-ink-800">Understood your document</h3>
+          </header>
+          <div className="flex flex-wrap gap-1.5">
+            {profile.doc_type && <Chip>{profile.doc_type}</Chip>}
+            {profile.tone && <Chip muted>{profile.tone}</Chip>}
+            {profile.document_number && <Chip muted>{profile.document_number}</Chip>}
+          </div>
+          {profile.summary && (
+            <p className="mt-2 text-[12.5px] leading-relaxed text-ink-600">{profile.summary}</p>
+          )}
+        </div>
+      )}
+
+      {hasUpdates && (
+        <div className="nf-card border-l-2 border-l-emerald-300 p-4">
+          <header className="mb-2 flex items-center gap-2">
+            <ClockIcon className="h-4 w-4 text-emerald-600" />
+            <h3 className="text-[13px] font-bold text-ink-800">Automatic updates</h3>
+          </header>
+          <ul className="space-y-1.5 text-[12.5px] text-ink-700">
+            {reps.map((r, i) => (
+              <li key={i} className="flex items-center gap-1.5">
+                <CheckCircleIcon className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                <span className="font-medium text-ink-500">{r.label}:</span>
+                <span className="text-ink-400 line-through">{r.find}</span>
+                <ArrowRightIcon className="h-3 w-3 text-ink-300" />
+                <span className="font-semibold text-ink-800">{r.replace}</span>
+              </li>
+            ))}
+            {revision && (
+              <li className="flex items-start gap-1.5">
+                <CheckCircleIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                <span>
+                  <span className="font-medium text-ink-500">Revision history:</span> added row{" "}
+                  <span className="font-semibold text-ink-800">
+                    {revision.row.filter(Boolean).join(" · ")}
+                  </span>
+                </span>
+              </li>
+            )}
+          </ul>
+          <p className="mt-2 text-[11px] text-ink-400">
+            These redundant fields are updated for you on the new version.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Chip({ children, muted }: { children: ReactNode; muted?: boolean }) {
+  return (
+    <span
+      className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+        muted ? "bg-ink-100 text-ink-600" : "bg-brand-50 text-brand-700"
+      }`}
+    >
+      {children}
+    </span>
+  );
+}
+
+/* ── Existing-section review card ─────────────────────────────────────── */
+
 function DiffCard({
   diff,
-  value,
-  onChange,
-  onReset,
+  decision,
+  isEditing,
+  onEdit,
+  onChangeText,
+  onChangeTitle,
+  onToggleAccept,
   onUseOriginal,
+  onResetProposed,
 }: {
   diff: ReviewDiff;
-  value: string;
-  onChange: (v: string) => void;
-  onReset: () => void;
+  decision: Decision;
+  isEditing: boolean;
+  onEdit: (on: boolean) => void;
+  onChangeText: (text: string) => void;
+  onChangeTitle: (title: string) => void;
+  onToggleAccept: () => void;
   onUseOriginal: () => void;
+  onResetProposed: () => void;
 }) {
-  const edited = value !== diff.proposed;
+  const aiChanged = sectionChanged(diff.original, diff.proposed);
+  const userEdited = decision.text !== diff.proposed || decision.title !== (diff.title || "");
+  const rejected = !decision.accepted;
+
+  const liveDiff: ReviewDiff = { ...diff, title: decision.title, proposed: decision.text };
+
+  let pill: { label: string; cls: string };
+  if (rejected) pill = { label: "Removed", cls: "bg-rose-50 text-rose-700" };
+  else if (userEdited) pill = { label: "Your edit", cls: "bg-amber-50 text-amber-700" };
+  else if (aiChanged) pill = { label: "AI revised", cls: "bg-emerald-50 text-emerald-700" };
+  else pill = { label: "Unchanged", cls: "bg-ink-100 text-ink-600" };
+
   return (
-    <li className="nf-card p-5">
+    <li className={`nf-card p-5 ${rejected ? "opacity-75" : ""}`}>
       <header className="mb-3 flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-bold text-ink-800">
-          {diff.title || diff.slot_id}
-        </h3>
         <div className="flex items-center gap-2">
-          {edited && (
-            <span className="rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-700">
-              edited
-            </span>
+          <h3 className="text-sm font-bold text-ink-800">{decision.title || diff.slot_id}</h3>
+          <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${pill.cls}`}>
+            {pill.label}
+          </span>
+        </div>
+        <div className="flex items-center gap-1.5">
+          {!rejected && (
+            <button
+              type="button"
+              onClick={() => onEdit(!isEditing)}
+              className={`nf-btn-ghost gap-1 px-2 py-1 text-[12px] ${isEditing ? "text-brand-600" : ""}`}
+            >
+              {isEditing ? <EyeIcon className="h-3.5 w-3.5" /> : <PencilIcon className="h-3.5 w-3.5" />}
+              {isEditing ? "Preview" : "Edit"}
+            </button>
           )}
           <button
             type="button"
-            onClick={onUseOriginal}
-            className="nf-btn-ghost px-2 py-1 text-[12px]"
+            onClick={onToggleAccept}
+            className={`nf-btn-ghost gap-1 px-2 py-1 text-[12px] ${rejected ? "text-emerald-600" : "text-rose-600"}`}
           >
-            Use original
-          </button>
-          <button
-            type="button"
-            onClick={onReset}
-            className="nf-btn-ghost px-2 py-1 text-[12px]"
-          >
-            Reset to proposed
+            {rejected ? (
+              <>
+                <RefreshIcon className="h-3.5 w-3.5" /> Restore
+              </>
+            ) : (
+              <>
+                <XIcon className="h-3.5 w-3.5" /> Remove section
+              </>
+            )}
           </button>
         </div>
       </header>
 
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-        <div>
-          <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-ink-500">
-            Original
-          </p>
-          <div className="max-h-56 overflow-auto rounded-lg bg-ink-50/70 px-3 py-2 text-[13px] leading-relaxed text-ink-600">
-            {diff.original ? (
-              diff.original
-            ) : (
-              <span className="italic text-ink-400">(empty)</span>
-            )}
+      {rejected ? (
+        <p className="rounded-lg bg-rose-50/60 px-3 py-2 text-[13px] text-rose-700 ring-1 ring-inset ring-rose-100">
+          This section (heading and content) will be removed from the new version. Restore it to
+          keep it.
+        </p>
+      ) : isEditing ? (
+        <div className="space-y-3">
+          <div>
+            <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+              Heading
+            </label>
+            <input
+              value={decision.title}
+              onChange={(e) => onChangeTitle(e.target.value)}
+              className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-[13px] font-semibold text-ink-800 focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100"
+            />
+          </div>
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+            <div>
+              <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+                Content
+                <span className="ml-1 font-normal normal-case text-ink-400">
+                  — one bullet per line, start with “- ”
+                </span>
+              </p>
+              <textarea
+                value={decision.text}
+                onChange={(e) => onChangeText(e.target.value)}
+                rows={Math.min(16, Math.max(5, decision.text.split("\n").length + 1))}
+                className="w-full resize-y rounded-lg border border-ink-200 bg-white px-3 py-2 font-mono text-[12.5px] leading-relaxed text-ink-800 focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100"
+              />
+            </div>
+            <div>
+              <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+                Live preview
+              </p>
+              <div className="max-h-72 overflow-auto rounded-lg border border-ink-100 bg-white px-3 py-2">
+                <SectionDiffView diff={liveDiff} mode="proposed" showHighlights={false} showTitle={false} />
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <button type="button" onClick={onUseOriginal} className="nf-btn-ghost px-2 py-1 text-[12px]">
+              Use original text
+            </button>
+            <button
+              type="button"
+              onClick={onResetProposed}
+              className="nf-btn-ghost px-2 py-1 text-[12px]"
+              disabled={!userEdited}
+            >
+              Reset to AI version
+            </button>
+            <button
+              type="button"
+              onClick={() => onEdit(false)}
+              className="nf-btn-ghost ml-auto gap-1 px-2 py-1 text-[12px] text-brand-600"
+            >
+              <CheckCircleIcon className="h-3.5 w-3.5" /> Done editing
+            </button>
           </div>
         </div>
-        <div>
-          <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-ink-500">
-            Revised (editable)
-          </p>
-          <textarea
-            value={value}
-            onChange={(e) => onChange(e.target.value)}
-            rows={Math.min(12, Math.max(4, Math.ceil(value.length / 64)))}
-            className="w-full resize-y rounded-lg border border-ink-200 bg-white px-3 py-2 text-[13px] leading-relaxed text-ink-800 focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100"
+      ) : (
+        <div className="rounded-lg border border-ink-100 bg-white px-1 py-1">
+          <SectionDiffView
+            diff={liveDiff}
+            mode="proposed"
+            showHighlights={aiChanged && !userEdited}
+            showTitle={false}
           />
         </div>
-      </div>
+      )}
 
-      {diff.sources && diff.sources.length > 0 && (
+      {diff.sources && diff.sources.length > 0 && !rejected && (
         <div className="mt-3 flex flex-wrap items-center gap-1.5">
           <span className="text-[11px] font-semibold uppercase tracking-wider text-ink-500">
             Sources
@@ -350,6 +623,103 @@ function DiffCard({
           ))}
         </div>
       )}
+    </li>
+  );
+}
+
+/* ── New-section card ─────────────────────────────────────────────────── */
+
+function NewSectionCard({
+  section,
+  onChange,
+  onRemove,
+}: {
+  section: NewSection;
+  onChange: (patch: Partial<NewSection>) => void;
+  onRemove: () => void;
+}) {
+  const liveDiff: ReviewDiff = {
+    slot_id: section.id,
+    title: section.title || "New section",
+    original: "",
+    proposed: section.text,
+    sources: [],
+  };
+  return (
+    <li className="nf-card border-l-2 border-l-emerald-300 p-5">
+      <header className="mb-3 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+            New section
+          </span>
+        </div>
+        <button
+          type="button"
+          onClick={onRemove}
+          className="nf-btn-ghost gap-1 px-2 py-1 text-[12px] text-rose-600"
+        >
+          <TrashIcon className="h-3.5 w-3.5" /> Discard
+        </button>
+      </header>
+
+      <div className="space-y-3">
+        <div className="flex flex-wrap gap-3">
+          <div className="min-w-[220px] flex-1">
+            <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+              Heading
+            </label>
+            <input
+              value={section.title}
+              onChange={(e) => onChange({ title: e.target.value })}
+              placeholder="e.g. 8. Appendix"
+              className="w-full rounded-lg border border-ink-200 bg-white px-3 py-1.5 text-[13px] font-semibold text-ink-800 placeholder:text-ink-400 focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+              Level
+            </label>
+            <select
+              value={section.level}
+              onChange={(e) => onChange({ level: Number(e.target.value) })}
+              className="rounded-lg border border-ink-200 bg-white px-2 py-1.5 text-[13px] text-ink-800 focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100"
+            >
+              <option value={1}>Heading 1</option>
+              <option value={2}>Heading 2</option>
+              <option value={3}>Heading 3</option>
+            </select>
+          </div>
+        </div>
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <div>
+            <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+              Content
+              <span className="ml-1 font-normal normal-case text-ink-400">
+                — one bullet per line, start with “- ”
+              </span>
+            </p>
+            <textarea
+              value={section.text}
+              onChange={(e) => onChange({ text: e.target.value })}
+              rows={Math.min(16, Math.max(5, section.text.split("\n").length + 1))}
+              placeholder={"Intro sentence.\n- First point\n- Second point"}
+              className="w-full resize-y rounded-lg border border-ink-200 bg-white px-3 py-2 font-mono text-[12.5px] leading-relaxed text-ink-800 placeholder:text-ink-400 focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100"
+            />
+          </div>
+          <div>
+            <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-ink-500">
+              Live preview
+            </p>
+            <div className="max-h-72 overflow-auto rounded-lg border border-ink-100 bg-white px-3 py-2">
+              {section.text.trim() ? (
+                <SectionDiffView diff={liveDiff} mode="proposed" showHighlights={false} showTitle={false} />
+              ) : (
+                <p className="text-[12px] italic text-ink-400">Start typing to preview…</p>
+              )}
+            </div>
+          </div>
+        </div>
+      </div>
     </li>
   );
 }

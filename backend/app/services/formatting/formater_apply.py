@@ -30,6 +30,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Emu, Inches, Pt, RGBColor
 
+from app.services.formatting.text_safe import xml_safe
 from app.schemas.document_model import (
     Alignment,
     BorderDef,
@@ -416,7 +417,7 @@ class DocumentApplier:
                 if run_idx == 0:
                     text = self._strip_leader(text)
                 if text:
-                    run = para.add_run(text)
+                    run = para.add_run(xml_safe(text))
                     self._apply_run_style(run, text_run.style_ref, text_run.inline_style)
                     emitted_text = True
 
@@ -647,7 +648,7 @@ class DocumentApplier:
 
                 # Add content
                 for text_run in cell_data.content:
-                    run = para.add_run(text_run.text)
+                    run = para.add_run(xml_safe(text_run.text))
                     self._apply_run_style(run, text_run.style_ref, text_run.inline_style)
 
                 # Apply cell style
@@ -785,7 +786,7 @@ class DocumentApplier:
 
     def _add_run(self, para, text_run: TextRun):
         """Add a text run to a paragraph with formatting."""
-        run = para.add_run(text_run.text)
+        run = para.add_run(xml_safe(text_run.text))
         self._apply_run_style(run, text_run.style_ref, text_run.inline_style)
 
         # Hyperlink
