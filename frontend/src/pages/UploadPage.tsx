@@ -401,7 +401,7 @@ export function UploadPage() {
               <h3 className="text-base font-bold text-ink-800">Files Added</h3>
               <p className="mt-0.5 text-xs text-ink-500">
                 {selectedWorkflow === "style-update"
-                  ? "Label which file is the raw target and which is the style template"
+                  ? "Label the raw target and the style template — the template can be an example document to copy, or a formatting guideline that describes the rules"
                   : "Specify the document version for each uploaded file"}
               </p>
             </header>
@@ -508,7 +508,15 @@ export function UploadPage() {
                               Style Template
                             </label>
                           </div>
-                        ) : (
+                        ) : null}
+                        {selectedWorkflow === "style-update" && f.version === "2" && (
+                          <p className="mt-1.5 text-[11px] leading-snug text-ink-400">
+                            Can be an example document (its look is copied) or a
+                            formatting guideline (its rules are read and applied).
+                            We auto-detect which on the next step.
+                          </p>
+                        )}
+                        {selectedWorkflow !== "style-update" && (
                           <div className="relative max-w-[200px]">
                             <input
                               type="text"

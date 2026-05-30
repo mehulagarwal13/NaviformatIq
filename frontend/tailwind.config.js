@@ -3,19 +3,26 @@ export default {
   content: ["./index.html", "./src/**/*.{ts,tsx}"],
   theme: {
     extend: {
-      // Navi FormatiQ brand palette — Deep Teal primary.
+      // Navi FormatiQ brand palette — Deep Navy primary.
       colors: {
+        // Interactive accent (buttons, links, icon accents). Anchored on
+        // #051D60 at 500 so `bg-brand-500` buttons render the requested color.
         brand: {
-          50: "#E6F5F7",
-          100: "#C2E8ED",
-          200: "#8FD4DD",
-          300: "#5BBFC9",
-          400: "#2FA8B5",
-          500: "#0A5A66", // Primary brand color (Deep Teal)
-          600: "#084E59",
-          700: "#063F48",
-          800: "#043139",
-          900: "#02222A",
+          50: "#ECEFF8",
+          100: "#D2DAF0",
+          200: "#A6B6E1",
+          300: "#7088C9",
+          400: "#3A57A3",
+          500: "#051D60", // Primary action color (buttons)
+          600: "#04174D",
+          700: "#03103A",
+          800: "#020A28",
+          900: "#010517",
+        },
+        // Dark UI chrome / surfaces ("anything else") + a lighter contrast step.
+        navy: {
+          DEFAULT: "#0D131F", // primary dark surface (navbar, filled chrome)
+          light: "#182954",   // lighter contrast (completed steps, accents)
         },
         ink: {
           50: "#F7F9FA",
@@ -27,7 +34,7 @@ export default {
           600: "#3E4C58",
           700: "#2B3640",
           800: "#1A222A",
-          900: "#0E141A",
+          900: "#0D131F",
         },
       },
       fontFamily: {
@@ -76,12 +83,24 @@ export default {
           "0%": { opacity: "0", transform: "translateY(16px)" },
           "100%": { opacity: "1", transform: "translateY(0)" },
         },
+        // Indeterminate progress bar — a segment sweeping across the track.
+        "progress-loop": {
+          "0%": { left: "-45%" },
+          "100%": { left: "100%" },
+        },
+        // Subtle highlight shimmer that travels across a surface.
+        shimmer: {
+          "0%": { transform: "translateX(-100%)" },
+          "100%": { transform: "translateX(100%)" },
+        },
       },
       animation: {
         "fade-up": "fade-up 0.4s ease-out both",
         "fade-in": "fade-in 0.2s ease-out both",
         "scale-in": "scale-in 0.25s ease-out both",
         "slide-up": "slide-up 0.35s ease-out both",
+        "progress-loop": "progress-loop 1.3s ease-in-out infinite",
+        shimmer: "shimmer 1.6s ease-in-out infinite",
       },
     },
   },

@@ -177,6 +177,9 @@ export interface RegenerateRequest {
   output_format?: string;
 }
 
+/** How the uploaded style template should be interpreted. */
+export type StyleSourceMode = "auto" | "guideline" | "example";
+
 export interface StyleRequest {
   content_document_id?: string;
   content_artifact_id?: string;
@@ -184,7 +187,74 @@ export interface StyleRequest {
   style_artifact_id?: string;
   normalize_fonts?: boolean;
   promote_headings?: boolean;
+  /** "auto" detects; "guideline" reads described rules; "example" copies the look. */
+  style_source_mode?: StyleSourceMode;
   output_format?: string;
+}
+
+export interface StyleInterpretRequest {
+  style_document_id?: string;
+  style_artifact_id?: string;
+  mode?: StyleSourceMode;
+}
+
+/** One heading rule lifted from a formatting guideline. */
+export interface StyleSpecHeading {
+  level?: number | null;
+  style_name?: string | null;
+  font?: string | null;
+  size_pt?: number | null;
+  bold?: boolean | null;
+  italic?: boolean | null;
+  underline?: boolean | null;
+  color_hex?: string | null;
+  alignment?: string | null;
+  bottom_border?: boolean | null;
+}
+
+/** The structured style rules extracted from a guideline (subset used for display). */
+export interface StyleSpec {
+  page?: {
+    width_in?: number | null;
+    height_in?: number | null;
+    orientation?: string | null;
+    margin_top_in?: number | null;
+    margin_bottom_in?: number | null;
+    margin_left_in?: number | null;
+    margin_right_in?: number | null;
+  };
+  body?: {
+    font?: string | null;
+    size_pt?: number | null;
+    color_hex?: string | null;
+    alignment?: string | null;
+    line_spacing?: number | null;
+    space_after_pt?: number | null;
+  };
+  headings?: StyleSpecHeading[];
+  table?: {
+    header_fill_hex?: string | null;
+    header_text_hex?: string | null;
+    header_bold?: boolean | null;
+    alt_row_fill_hex?: string | null;
+    border_color_hex?: string | null;
+  };
+  header_footer?: Record<string, unknown>;
+  colors?: Record<string, string>;
+  accent_color_hex?: string | null;
+  notes?: string[];
+}
+
+export interface StyleInterpretResponse {
+  effective_kind: StyleSourceMode | "guideline" | "example";
+  detected_kind: "guideline" | "example";
+  confidence: number;
+  reason: string;
+  method: "llm" | "heuristic" | "forced";
+  summary: string;
+  spec?: StyleSpec | null;
+  notes?: string[];
+  palette?: Record<string, string>;
 }
 
 export interface ComplianceRequest {

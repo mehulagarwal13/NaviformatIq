@@ -111,7 +111,29 @@ class StyleRequest(BaseModel):
     style_document_id: Optional[uuid.UUID] = None
     normalize_fonts: bool = True
     promote_headings: bool = True
+    # How to interpret the style source: 'auto' (detect), 'guideline' (read the
+    # described rules), or 'example' (copy the document's own look).
+    style_source_mode: str = "auto"
     output_format: str = "docx"
+
+
+class StyleInterpretRequest(BaseModel):
+    """Preview how the style source will be interpreted (no document produced)."""
+    style_artifact_id: Optional[uuid.UUID] = None
+    style_document_id: Optional[uuid.UUID] = None
+    mode: str = "auto"  # auto | guideline | example
+
+
+class StyleInterpretResponse(BaseModel):
+    effective_kind: str          # the mode that will actually be used
+    detected_kind: str           # the classifier's verdict (before any override)
+    confidence: float
+    reason: str
+    method: str                  # "llm" | "heuristic" | "forced"
+    summary: str
+    spec: Optional[dict] = None  # the extracted StyleSpec (guideline mode only)
+    notes: list[str] = Field(default_factory=list)
+    palette: dict = Field(default_factory=dict)
 
 
 class ComplianceRequest(BaseModel):

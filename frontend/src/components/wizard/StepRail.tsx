@@ -46,21 +46,29 @@ export function StepRail({ steps, activeKey, completedKeys }: StepRailProps) {
           // otherwise highest on left so right arrows overlap correctly.
           const zIndex = isActive ? total + 1 : total - idx;
 
-          // Colors — active step gets a brighter, more vivid teal
+          // Colors — active step uses the brand action blue; completed/past
+          // steps use the lighter navy contrast; upcoming stays light.
           const bg = isActive
-            ? "#0E7490"
+            ? "#051D60"
             : isFilled
-            ? "#0A5A66"
+            ? "#182954"
             : "#EEF2F4";
-          const color = isFilled ? "#FFFFFF" : "#6B7280";
+          const color = isFilled ? "#FFFFFF" : "#5A6976";
           const fontWeight = isActive ? 700 : 600;
 
-          // Outline via drop-shadow (follows clip-path unlike CSS border)
-          // Active step gets a prominent glow
-          const borderColor = isFilled ? "#063F48" : "#B7C2C8";
+          // Crisp outline that traces the clip-path. CSS borders can't follow a
+          // clip-path, so we stack four thin directional drop-shadows to draw a
+          // ~1px outline around the arrow, then layer depth/glow on top.
+          const outlineColor = isFilled ? "#0D131F" : "#B7C2C8";
+          const outline = [
+            `drop-shadow(0.75px 0 0 ${outlineColor})`,
+            `drop-shadow(-0.75px 0 0 ${outlineColor})`,
+            `drop-shadow(0 0.75px 0 ${outlineColor})`,
+            `drop-shadow(0 -0.75px 0 ${outlineColor})`,
+          ].join(" ");
           const dropShadow = isActive
-            ? `drop-shadow(0 0 6px rgba(14, 116, 144, 0.6)) drop-shadow(0 0 1px #063F48) drop-shadow(0 2px 4px rgba(0,0,0,0.12))`
-            : `drop-shadow(0 0 0.5px ${borderColor}) drop-shadow(0 1px 2px rgba(0,0,0,0.06))`;
+            ? `${outline} drop-shadow(0 0 7px rgba(5,29,96,0.45)) drop-shadow(0 2px 5px rgba(0,0,0,0.16))`
+            : `${outline} drop-shadow(0 1px 2px rgba(0,0,0,0.07))`;
 
           // Label only — no tick icon
           const content = (

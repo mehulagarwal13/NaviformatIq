@@ -6,7 +6,6 @@ import {
   CalendarIcon,
   FolderIcon,
   ClockIcon,
-  PlayCircleIcon,
   ChevronDownIcon,
   TrashIcon,
 } from "@/components/icons/Icons";
@@ -110,12 +109,12 @@ export function RecentDocuments({
             id="recent-analyses-heading"
             className="text-lg font-bold tracking-tight text-ink-800"
           >
-            Recent Document Formatting
+            Recent Projects
           </h2>
           <p className="text-sm text-ink-500">
             {loading
               ? "Loading…"
-              : `${filtered.length} campaign${filtered.length !== 1 ? "s" : ""} found`}
+              : `${filtered.length} project${filtered.length !== 1 ? "s" : ""}`}
           </p>
         </div>
 
@@ -127,7 +126,7 @@ export function RecentDocuments({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search campaigns..."
+              placeholder="Search projects..."
               className="w-48 rounded-lg border border-ink-200 bg-white py-2 pl-9 pr-3 text-sm text-ink-700 placeholder-ink-400 outline-none transition-colors focus:border-brand-400 focus:ring-2 focus:ring-brand-100"
             />
           </div>
@@ -210,8 +209,8 @@ function CampaignCard({
   const { label: statusLabel, color: statusColor } =
     PROGRESS_META[doc.progress] ?? PROGRESS_META.not_started;
 
-  // Generate a stable campaign ID from the project UUID
-  const campaignId = `CAMP-${new Date(doc.lastModified).getFullYear()}-${doc.id.slice(0, 3).toUpperCase()}`;
+  // Generate a stable, human-friendly project ID from the project UUID.
+  const projectId = `PROJ-${new Date(doc.lastModified).getFullYear()}-${doc.id.slice(0, 3).toUpperCase()}`;
 
   const delayMs = Math.min(index, 6) * 50;
 
@@ -267,30 +266,18 @@ function CampaignCard({
         {doc.name}
       </h3>
 
-      {/* Campaign ID */}
+      {/* Project ID */}
       <p className="mt-0.5 text-xs text-ink-500">
-        ID: {campaignId}
+        ID: {projectId}
       </p>
 
-      {/* Meta row */}
-      <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-ink-500">
-        <span className="inline-flex items-center gap-1">
+      {/* Meta: created date + last updated */}
+      <div className="mt-3 flex items-center justify-between text-xs text-ink-500">
+        <span className="inline-flex items-center gap-1.5">
           <CalendarIcon className="h-3.5 w-3.5" />
           {dateFormatter.format(new Date(doc.lastModified))}
         </span>
-        <span className="inline-flex items-center gap-1">
-          <FileTextIcon className="h-3.5 w-3.5" />
-          Documents
-        </span>
-      </div>
-
-      {/* Bottom row: run count + last updated */}
-      <div className="mt-2 flex items-center justify-between text-xs text-ink-400">
-        <span className="inline-flex items-center gap-1">
-          <PlayCircleIcon className="h-3.5 w-3.5" />
-          Runs
-        </span>
-        <span className="inline-flex items-center gap-1">
+        <span className="inline-flex items-center gap-1.5 text-ink-400">
           <ClockIcon className="h-3.5 w-3.5" />
           {formatRelative(doc.lastModified)}
         </span>
@@ -313,12 +300,12 @@ function EmptyState({ hasSearch }: { hasSearch: boolean }) {
         <FileTextIcon className="h-6 w-6" />
       </span>
       <p className="text-sm font-medium text-ink-700">
-        {hasSearch ? "No matching document formatting" : "No recent document formatting"}
+        {hasSearch ? "No matching projects" : "No projects yet"}
       </p>
       <p className="text-xs text-ink-500">
         {hasSearch
           ? "Try a different search term."
-          : "Start a new document formatting to see your work here."}
+          : "Start a new project to see it here."}
       </p>
     </div>
   );

@@ -25,6 +25,8 @@ class DocuMorphState(TypedDict, total=False):
     output_format: str              # docx | pdf | pdfa
     normalize_fonts: bool           # F2
     promote_headings: bool          # F2
+    style_source_mode: str          # F2: auto | guideline | example
+    style_interpretation: dict | None  # F2: what the style source was detected as + applied
     user_suggestions: str | None    # F1 free-text change requests
 
     template_format: str | None

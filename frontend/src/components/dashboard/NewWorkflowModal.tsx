@@ -69,13 +69,13 @@ export function NewWorkflowModal({ open, onClose, onStart }: NewWorkflowModalPro
       }}
       role="dialog"
       aria-modal="true"
-      aria-label="Start new analysis"
+      aria-label="Start new project"
     >
       <div className="nf-modal-panel">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-ink-100 px-6 py-4">
           <h2 className="text-lg font-bold tracking-tight text-ink-800">
-            Start New Document Formatting
+            Start New Project
           </h2>
           <button
             type="button"
@@ -95,7 +95,7 @@ export function NewWorkflowModal({ open, onClose, onStart }: NewWorkflowModalPro
               htmlFor="workflow-name"
               className="block text-sm font-semibold text-ink-700 mb-1.5"
             >
-              Workflow Name
+              Project Name
             </label>
             <input
               ref={inputRef}
@@ -179,7 +179,7 @@ export function NewWorkflowModal({ open, onClose, onStart }: NewWorkflowModalPro
             onClick={handleSubmit}
             className="nf-btn-primary"
           >
-            Start Formatting
+            Create Project
             <ArrowRightIcon className="h-4 w-4" />
           </button>
         </div>

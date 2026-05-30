@@ -82,6 +82,7 @@ async def style_apply_node(state: dict[str, Any]) -> dict[str, Any]:
     content_uri = state.get("draft_file_uri")
     styling_json = state.get("content_styling_json")
     warnings = list(state.get("warnings") or [])
+    interpretation: dict[str, Any] | None = None
 
     if styling_json is not None and content_uri:
         # Manual-edit path: apply an edited DocumentStyling to extracted content.
@@ -100,27 +101,51 @@ async def style_apply_node(state: dict[str, Any]) -> dict[str, Any]:
 
         result = await run_sync(_apply)
     else:
-        # Donor-doc path: transfer style source -> content target.
-        from app.services.style.style_engine import transfer_style
+        # Style-source path: adapt to whether the style template is an EXAMPLE
+        # document (copy its look) or a FORMATTING GUIDELINE (read its rules).
+        from app.services.style.style_engine import transfer_style_smart
 
         style_uri = state.get("template_file_uri")
+        mode = state.get("style_source_mode", "auto")
         content_bytes = await run_sync(load_bytes, content_uri)
         style_bytes = await run_sync(load_bytes, style_uri)
-        result = await run_sync(
-            transfer_style,
+        outcome = await run_sync(
+            transfer_style_smart,
             content_bytes,
             filename_from_uri(content_uri, "content.docx"),
             style_bytes,
             filename_from_uri(style_uri, "style.docx"),
+            mode=mode,
             normalize_fonts=state.get("normalize_fonts", True),
             promote_headings=state.get("promote_headings", True),
         )
+        result = outcome.docx_bytes
+        interpretation = {
+            "mode_used": outcome.mode_used,
+            "detected_kind": outcome.detected_kind,
+            "confidence": outcome.confidence,
+            "reason": outcome.reason,
+            "summary": outcome.summary,
+            "spec": outcome.spec,
+        }
+        if outcome.mode_used == "guideline":
+            warnings.append(
+                f"Style template read as a STYLE GUIDE "
+                f"({outcome.confidence:.0%} confidence) — applied {outcome.summary}."
+            )
+        else:
+            warnings.append(
+                "Style template treated as an example document — "
+                "transplanted its visual identity onto your content."
+            )
+        warnings.extend(outcome.warnings)
 
     key = storage.make_key(project_id=pid, kind="rendered", filename="styled.docx")
     obj = await run_sync(storage.put, result, key=key, content_type=DOCX_MIME)
     return {
         "rendered_docx_uri": obj.uri,
         "warnings": warnings,
+        "style_interpretation": interpretation,
         "status": "done",
         "current_agent": "style_apply",
     }

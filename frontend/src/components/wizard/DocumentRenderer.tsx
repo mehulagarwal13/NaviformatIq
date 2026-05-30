@@ -313,7 +313,7 @@ export function DocumentRenderer({
               className="w-1 h-6 rounded-full"
               style={{
                 backgroundColor:
-                  mode === "original" ? "#0A5A66" : "#059669",
+                  mode === "original" ? "#051D60" : "#059669",
               }}
             />
             <h2

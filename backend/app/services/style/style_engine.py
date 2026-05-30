@@ -35,7 +35,7 @@ import copy
 import io
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
 
 from docx import Document
 from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -43,6 +43,15 @@ from docx.opc.constants import RELATIONSHIP_TYPE as RT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
+
+if TYPE_CHECKING:  # annotations only — avoids any import cycle at runtime
+    from app.services.style.guideline_interpreter import (
+        HeaderFooterSpec,
+        ListSpec,
+        PageSpec,
+        StyleSpec,
+        TableSpec,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -845,3 +854,432 @@ def transfer_style_files(
     with open(output_path, "wb") as fh:
         fh.write(result)
     return output_path
+
+
+# ===========================================================================
+# Guideline path: apply a structured StyleSpec onto the content .docx in place
+# ===========================================================================
+#
+# When the style source is a *formatting guideline* (rules described in prose /
+# tables, not a sample to copy), ``guideline_interpreter`` distils it into a
+# :class:`StyleSpec`. We apply that spec onto the content document's REAL OOXML
+# — mutating named styles, tables, header/footer and page setup — so every
+# paragraph, table and image of the content is preserved, exactly like the
+# example path. Every sub-step is defensive: a failure appends a warning and
+# the rest of the rules still land.
+
+def _rfonts_set(rpr, font_name: str) -> None:
+    rfonts = rpr.find(qn("w:rFonts"))
+    if rfonts is None:
+        rfonts = OxmlElement("w:rFonts")
+        rpr.insert(0, rfonts)
+    for attr in ("w:ascii", "w:hAnsi", "w:cs", "w:eastAsia"):
+        rfonts.set(qn(attr), font_name)
+
+
+def _add_para_border(pPr, side: str, color_hex: Optional[str], width_pt: float) -> None:
+    """Add a single-line paragraph border on one ``side`` (top|bottom|left|right)."""
+    existing = pPr.find(qn("w:pBdr"))
+    if existing is not None:
+        pPr.remove(existing)
+    pBdr = OxmlElement("w:pBdr")
+    b = OxmlElement(f"w:{side}")
+    b.set(qn("w:val"), "single")
+    b.set(qn("w:sz"), str(max(2, int(round((width_pt or 1.0) * 8)))))  # eighths of a pt
+    b.set(qn("w:space"), "1")
+    b.set(qn("w:color"), (color_hex or "auto"))
+    pBdr.append(b)
+    # CT_PPr ordering: pBdr sits just after pStyle.
+    pstyle = pPr.find(qn("w:pStyle"))
+    if pstyle is not None:
+        pstyle.addnext(pBdr)
+    else:
+        pPr.insert(0, pBdr)
+
+
+def _set_cell_shading(cell, fill_hex: str) -> None:
+    tcPr = cell._tc.get_or_add_tcPr()
+    for shd in tcPr.findall(qn("w:shd")):
+        tcPr.remove(shd)
+    shd = OxmlElement("w:shd")
+    shd.set(qn("w:val"), "clear")
+    shd.set(qn("w:color"), "auto")
+    shd.set(qn("w:fill"), fill_hex)
+    tcPr.append(shd)
+
+
+def _make_borders(tag: str, color_hex: Optional[str], width_pt: float, sides) -> "OxmlElement":
+    el = OxmlElement(tag)
+    sz = str(max(2, int(round((width_pt or 0.5) * 8))))
+    for side in sides:
+        b = OxmlElement(f"w:{side}")
+        b.set(qn("w:val"), "single")
+        b.set(qn("w:sz"), sz)
+        b.set(qn("w:space"), "0")
+        b.set(qn("w:color"), (color_hex or "auto"))
+        el.append(b)
+    return el
+
+
+def _set_table_borders(table, color_hex: Optional[str], width_pt: float) -> None:
+    tblPr = table._tbl.tblPr
+    for tb in tblPr.findall(qn("w:tblBorders")):
+        tblPr.remove(tb)
+    tblPr.append(_make_borders(
+        "w:tblBorders", color_hex, width_pt,
+        sides=("top", "left", "bottom", "right", "insideH", "insideV"),
+    ))
+
+
+def _set_table_cell_margins(table, top_in: Optional[float], left_in: Optional[float]) -> None:
+    tblPr = table._tbl.tblPr
+    for cm in tblPr.findall(qn("w:tblCellMar")):
+        tblPr.remove(cm)
+    cm = OxmlElement("w:tblCellMar")
+
+    def _mar(tag: str, inches: float):
+        e = OxmlElement(tag)
+        e.set(qn("w:w"), str(int(round(inches * 1440))))
+        e.set(qn("w:type"), "dxa")
+        cm.append(e)
+
+    if top_in is not None:
+        _mar("w:top", top_in)
+        _mar("w:bottom", top_in)
+    if left_in is not None:
+        _mar("w:left", left_in)
+        _mar("w:right", left_in)
+    if len(cm):
+        tblPr.append(cm)
+
+
+def _style_cell_runs(cell, *, font=None, size_pt=None, color_hex=None, bold=None) -> None:
+    for para in cell.paragraphs:
+        for run in para.runs:
+            if font:
+                run.font.name = font
+                _rfonts_set(run._r.get_or_add_rPr(), font)
+            if size_pt is not None:
+                run.font.size = Pt(size_pt)
+            if color_hex:
+                try:
+                    run.font.color.rgb = RGBColor.from_string(color_hex)
+                except Exception:
+                    pass
+            if bold is not None:
+                run.font.bold = bold
+
+
+def _apply_table_spec(table, t: "TableSpec", warnings: list[str]) -> None:
+    try:
+        if t.border_color_hex or t.border_width_pt:
+            _set_table_borders(table, t.border_color_hex, t.border_width_pt or 0.5)
+        if t.cell_padding_top_in is not None or t.cell_padding_left_in is not None:
+            _set_table_cell_margins(table, t.cell_padding_top_in, t.cell_padding_left_in)
+        header_styled = bool(
+            t.header_fill_hex or t.header_text_hex or t.header_bold
+            or t.header_font or t.header_size_pt
+        )
+        for ri, row in enumerate(table.rows):
+            if ri == 0 and header_styled:
+                for cell in row.cells:
+                    if t.header_fill_hex:
+                        _set_cell_shading(cell, t.header_fill_hex)
+                    _style_cell_runs(
+                        cell, font=t.header_font, size_pt=t.header_size_pt,
+                        color_hex=t.header_text_hex, bold=t.header_bold,
+                    )
+                continue
+            # Data rows: shade every other one + apply the table body look.
+            if t.alt_row_fill_hex and ri >= 1 and ri % 2 == 0:
+                for cell in row.cells:
+                    _set_cell_shading(cell, t.alt_row_fill_hex)
+            if t.body_font or t.body_size_pt:
+                for cell in row.cells:
+                    _style_cell_runs(cell, font=t.body_font, size_pt=t.body_size_pt)
+    except Exception as e:  # noqa: BLE001 — never let table styling break the run
+        warnings.append(f"table styling skipped: {e}")
+
+
+def _apply_page_spec(doc, page: "PageSpec", warnings: list[str]) -> None:
+    try:
+        from docx.enum.section import WD_ORIENT
+
+        for section in doc.sections:
+            if page.margin_top_in is not None:
+                section.top_margin = Inches(page.margin_top_in)
+            if page.margin_bottom_in is not None:
+                section.bottom_margin = Inches(page.margin_bottom_in)
+            if page.margin_left_in is not None:
+                section.left_margin = Inches(page.margin_left_in)
+            if page.margin_right_in is not None:
+                section.right_margin = Inches(page.margin_right_in)
+            if page.width_in:
+                section.page_width = Inches(page.width_in)
+            if page.height_in:
+                section.page_height = Inches(page.height_in)
+            if page.orientation:
+                o = page.orientation.lower()
+                if o.startswith("land"):
+                    section.orientation = WD_ORIENT.LANDSCAPE
+                elif o.startswith("port"):
+                    section.orientation = WD_ORIENT.PORTRAIT
+    except Exception as e:  # noqa: BLE001
+        warnings.append(f"page setup skipped: {e}")
+
+
+def _apply_list_spec(doc, lst: "ListSpec", warnings: list[str]) -> None:
+    if lst.bullet_indent_in is None and lst.bullet_hanging_in is None:
+        return
+    try:
+        for name in ("List Bullet", "List Number", "List Paragraph"):
+            try:
+                st = doc.styles[name]
+            except KeyError:
+                continue
+            pf = st.paragraph_format
+            if lst.bullet_indent_in is not None:
+                pf.left_indent = Inches(lst.bullet_indent_in)
+            if lst.bullet_hanging_in is not None:
+                pf.first_line_indent = Inches(-lst.bullet_hanging_in)
+    except Exception as e:  # noqa: BLE001
+        warnings.append(f"list spec skipped: {e}")
+
+
+def _write_header_footer_part(part, left: Optional[str], right: Optional[str],
+                              hf: "HeaderFooterSpec", border_hex: Optional[str],
+                              *, border_side: str) -> None:
+    from docx.enum.text import WD_TAB_ALIGNMENT
+
+    part.is_linked_to_previous = False
+    para = part.paragraphs[0] if part.paragraphs else part.add_paragraph()
+    # Clear existing runs.
+    for r in list(para.runs):
+        r._r.getparent().remove(r._r)
+    # Right-aligned tab stop at the content width so the right text hugs the margin.
+    try:
+        para.paragraph_format.tab_stops.clear_all()
+        para.paragraph_format.tab_stops.add_tab_stop(Inches(6.5), WD_TAB_ALIGNMENT.RIGHT)
+    except Exception:
+        pass
+
+    def _add(text: str):
+        run = para.add_run(text or "")
+        if hf.font:
+            run.font.name = hf.font
+            _rfonts_set(run._r.get_or_add_rPr(), hf.font)
+        if hf.size_pt is not None:
+            run.font.size = Pt(hf.size_pt)
+        if hf.color_hex:
+            try:
+                run.font.color.rgb = RGBColor.from_string(hf.color_hex)
+            except Exception:
+                pass
+
+    _add(left or "")
+    if right:
+        para.add_run("\t")
+        _add(right)
+    if border_hex:
+        _add_para_border(para._p.get_or_add_pPr(), border_side, border_hex, 1.0)
+
+
+def _apply_header_footer_spec(doc, hf: "HeaderFooterSpec", warnings: list[str]) -> None:
+    try:
+        for section in doc.sections:
+            if hf.header_left or hf.header_right:
+                _write_header_footer_part(
+                    section.header, hf.header_left, hf.header_right, hf,
+                    hf.header_border_color_hex, border_side="bottom",
+                )
+            if hf.footer_left or hf.footer_right:
+                _write_header_footer_part(
+                    section.footer, hf.footer_left, hf.footer_right, hf,
+                    hf.footer_border_color_hex, border_side="top",
+                )
+    except Exception as e:  # noqa: BLE001
+        warnings.append(f"header/footer skipped: {e}")
+
+
+def apply_style_spec_to_docx(
+    content_bytes: bytes,
+    spec: "StyleSpec",
+    *,
+    normalize_fonts: bool = True,
+    promote_headings: bool = True,
+) -> tuple[bytes, list[str]]:
+    """Apply a structured :class:`StyleSpec` onto a content .docx in place.
+
+    Returns ``(docx_bytes, warnings)``. Content body XML (paragraphs, tables,
+    images) is preserved — only the *style layer* is rewritten."""
+    warnings: list[str] = []
+    doc = Document(io.BytesIO(content_bytes))
+    body = spec.body
+    body_font = body.font
+
+    # 1) Document-wide default font so everything inheriting picks up the body font.
+    if body_font or body.size_pt:
+        try:
+            _set_docdefaults_font(doc, body_font or "Calibri", body.size_pt)
+        except Exception as e:  # noqa: BLE001
+            warnings.append(f"doc defaults skipped: {e}")
+
+    # 2) Normal style → body look.
+    try:
+        normal = doc.styles["Normal"]
+        if body_font or body.size_pt or body.color_hex:
+            _set_style_font(normal, body_font, body.size_pt, body.color_hex)
+        _apply_alignment_spacing(
+            normal, body.alignment, body.space_after_pt, body.line_spacing, body.space_before_pt
+        )
+    except KeyError:
+        pass
+
+    # 3) Heading / named styles.
+    for rule in spec.headings:
+        name = rule.style_name or (f"Heading {rule.level}" if rule.level else None)
+        if not name:
+            continue
+        try:
+            st = doc.styles[name]
+        except KeyError:
+            warnings.append(f"style {name!r} not present in document; skipped")
+            continue
+        _set_style_font(st, rule.font or body_font, rule.size_pt, rule.color_hex)
+        _set_style_bool(st, bold=rule.bold, italic=rule.italic, underline=rule.underline)
+        _apply_alignment_spacing(st, rule.alignment, rule.space_after_pt, None, rule.space_before_pt)
+        if rule.bottom_border:
+            try:
+                _add_para_border(
+                    st.element.get_or_add_pPr(), "bottom",
+                    rule.border_color_hex or rule.color_hex or spec.accent_color_hex,
+                    rule.border_width_pt or 1.0,
+                )
+            except Exception as e:  # noqa: BLE001
+                warnings.append(f"heading border skipped: {e}")
+
+    # 4) Normalize remaining fonts onto the body font (when requested).
+    if normalize_fonts and body_font:
+        try:
+            _normalize_fonts(doc, body_font)
+        except Exception as e:  # noqa: BLE001
+            warnings.append(f"font normalization skipped: {e}")
+
+    # 5) Page setup (margins / size / orientation).
+    _apply_page_spec(doc, spec.page, warnings)
+
+    # 6) Lists.
+    _apply_list_spec(doc, spec.lists, warnings)
+
+    # 7) Tables — restyle every table already in the content document.
+    if any(getattr(spec.table, f) is not None for f in spec.table.model_fields):
+        for table in doc.tables:
+            _apply_table_spec(table, spec.table, warnings)
+
+    # 8) Header / footer.
+    if any(getattr(spec.header_footer, f) for f in spec.header_footer.model_fields):
+        _apply_header_footer_spec(doc, spec.header_footer, warnings)
+
+    # 9) Promote bold-Normal pseudo-headings to real Heading styles.
+    if promote_headings:
+        try:
+            _promote_headings(doc)
+        except Exception as e:  # noqa: BLE001
+            warnings.append(f"heading promotion skipped: {e}")
+
+    out = io.BytesIO()
+    doc.save(out)
+    return out.getvalue(), warnings
+
+
+# ---------------------------------------------------------------------------
+# Smart dispatcher: classify the style source, then route to the right path
+# ---------------------------------------------------------------------------
+
+@dataclass
+class StyleTransferOutcome:
+    """Result of a smart style transfer — bytes plus what was detected/done."""
+    docx_bytes: bytes
+    mode_used: str            # "guideline" | "example"
+    detected_kind: str        # classifier's verdict (even when overridden)
+    confidence: float
+    reason: str
+    summary: str              # human-readable description of what was applied
+    spec: Optional[dict]      # StyleSpec.model_dump() when a guideline was used
+    warnings: list[str] = field(default_factory=list)
+
+
+def transfer_style_smart(
+    content_bytes: bytes,
+    content_name: str,
+    style_bytes: bytes,
+    style_name: str,
+    *,
+    mode: str = "auto",
+    normalize_fonts: bool = True,
+    promote_headings: bool = True,
+) -> StyleTransferOutcome:
+    """Apply a style source onto the content, adapting to the source's nature.
+
+    ``mode``: 'auto' (classify the source), 'guideline' (force rule-extraction),
+    or 'example' (force the transplant/PDF-profile path). The content document
+    MUST be a .docx; the style source may be .docx or .pdf in either mode."""
+    from app.services.style.guideline_interpreter import (
+        decide_style_mode,
+        extract_style_source_text,
+        interpret_guideline,
+        style_spec_summary,
+    )
+
+    if not _looks_like_docx(content_bytes):
+        raise ValueError(
+            "Style transfer requires the CONTENT document to be a .docx "
+            f"(got {content_name!r}). PDF content is not yet supported."
+        )
+
+    digest = extract_style_source_text(style_bytes, style_name)
+    effective, cls = decide_style_mode(digest, mode)
+    warnings: list[str] = []
+
+    if effective == "guideline":
+        spec = interpret_guideline(digest)
+        if spec.is_empty():
+            warnings.append(
+                "No concrete formatting rules could be extracted from the "
+                "guideline — falling back to copying the document's own look."
+            )
+            out = transfer_style(
+                content_bytes, content_name, style_bytes, style_name,
+                normalize_fonts=normalize_fonts, promote_headings=promote_headings,
+            )
+            return StyleTransferOutcome(
+                docx_bytes=out, mode_used="example", detected_kind=cls.kind,
+                confidence=cls.confidence, reason=cls.reason,
+                summary="No rules detected; transplanted the document's own styling.",
+                spec=None, warnings=warnings,
+            )
+        result, applied = apply_style_spec_to_docx(
+            content_bytes, spec,
+            normalize_fonts=normalize_fonts, promote_headings=promote_headings,
+        )
+        warnings.extend(applied)
+        if spec.notes:
+            warnings.extend(f"Guideline note: {n}" for n in spec.notes[:5])
+        return StyleTransferOutcome(
+            docx_bytes=result, mode_used="guideline", detected_kind=cls.kind,
+            confidence=cls.confidence, reason=cls.reason,
+            summary=style_spec_summary(spec),
+            spec=spec.model_dump(exclude_none=True), warnings=warnings,
+        )
+
+    # Example path — transplant OOXML (docx) or profile + apply (pdf).
+    out = transfer_style(
+        content_bytes, content_name, style_bytes, style_name,
+        normalize_fonts=normalize_fonts, promote_headings=promote_headings,
+    )
+    return StyleTransferOutcome(
+        docx_bytes=out, mode_used="example", detected_kind=cls.kind,
+        confidence=cls.confidence, reason=cls.reason,
+        summary="Transplanted the example document's visual identity.",
+        spec=None, warnings=warnings,
+    )

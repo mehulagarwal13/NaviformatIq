@@ -6,6 +6,9 @@ import { NewWorkflowModal } from "@/components/dashboard/NewWorkflowModal";
 import {
   PlusCircleIcon,
   ArrowRightIcon,
+  DocumentDuplicateIcon,
+  PaintBrushIcon,
+  ShieldCheckIcon,
 } from "@/components/icons/Icons";
 import { WORKFLOW_DEFINITIONS } from "@/config/wizardSteps";
 import { useWorkflow } from "@/context/WorkflowContext";
@@ -97,6 +100,25 @@ function inferResumeStep(
   }
   return lastIdx >= 0 ? stepKeys[lastIdx] : "upload";
 }
+
+/** Tool capabilities surfaced as highlights near the top of the dashboard. */
+const CAPABILITIES = [
+  {
+    icon: DocumentDuplicateIcon,
+    title: "Generate New Version",
+    desc: "Revise a document while keeping its structure intact.",
+  },
+  {
+    icon: PaintBrushIcon,
+    title: "Update Style",
+    desc: "Apply a template or formatting guideline.",
+  },
+  {
+    icon: ShieldCheckIcon,
+    title: "Compliance Check",
+    desc: "Flag gaps and deviations before submission.",
+  },
+] as const;
 
 /**
  * Workflow Selection Dashboard — GSK QA Assist style.
@@ -291,11 +313,30 @@ export function WorkflowSelectionDashboard() {
             Welcome back!
           </h1>
           <p className="mt-1 text-sm text-ink-500 sm:text-base">
-            Select an existing Document Formatting or start a new Document Formatting
+            Your AI workspace for clinical &amp; regulatory document formatting.
           </p>
         </section>
 
-        {/* Start New Analysis CTA */}
+        {/* What you can do — capability highlights */}
+        <section
+          className="mt-6 grid grid-cols-1 gap-4 animate-fade-up sm:grid-cols-3"
+          style={{ animationDelay: "40ms" }}
+          aria-label="What you can do"
+        >
+          {CAPABILITIES.map(({ icon: Icon, title, desc }) => (
+            <div key={title} className="nf-card flex items-start gap-3 p-4">
+              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-brand-50 text-brand-500 ring-1 ring-inset ring-brand-100">
+                <Icon className="h-5 w-5" />
+              </span>
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-ink-800">{title}</p>
+                <p className="mt-0.5 text-[12.5px] leading-snug text-ink-500">{desc}</p>
+              </div>
+            </div>
+          ))}
+        </section>
+
+        {/* Start New Project CTA */}
         <section className="mt-6 animate-fade-up" style={{ animationDelay: "60ms" }}>
           <button
             type="button"
@@ -308,10 +349,10 @@ export function WorkflowSelectionDashboard() {
             </span>
             <div className="min-w-0 flex-1">
               <h2 className="text-lg font-bold tracking-tight text-ink-800">
-                Start New Document Formatting
+                Start New Project
               </h2>
               <p className="text-sm text-ink-500">
-                Begin a new Document Formatting project
+                Upload your documents and begin formatting
               </p>
             </div>
             <ArrowRightIcon className="h-5 w-5 shrink-0 text-brand-400 transition-all duration-200 group-hover:translate-x-1 group-hover:text-brand-600" />
@@ -339,7 +380,7 @@ export function WorkflowSelectionDashboard() {
         </div>
 
         {/* Footer */}
-        <footer className="mt-12 flex flex-col items-center justify-between gap-2 border-t border-ink-100 pt-6 text-xs text-ink-400 sm:flex-row">
+        <footer className="mt-16 flex flex-col items-center justify-between gap-2 border-t border-ink-200 pt-6 text-xs text-ink-400 sm:flex-row">
           <span>&copy; {new Date().getFullYear()} Navikenz. All rights reserved.</span>
           <span>Navi FormatiQ &middot; v0.1.0</span>
         </footer>

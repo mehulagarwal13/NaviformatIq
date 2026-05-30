@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agents.runner import execute_run, resume_run
+from app.core.concurrency import run_sync
 from app.core.events import get_event_bus
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.deps import get_db, resolve_artifact_uri
@@ -23,6 +24,8 @@ from app.schemas.api import (
     ResumeRequest,
     RunDetail,
     RunStarted,
+    StyleInterpretRequest,
+    StyleInterpretResponse,
     StyleRequest,
 )
 
@@ -94,10 +97,64 @@ async def start_style(
         "template_file_uri": style_uri,   # style source
         "draft_file_uri": content_uri,    # content target
         "normalize_fonts": body.normalize_fonts, "promote_headings": body.promote_headings,
+        "style_source_mode": body.style_source_mode,
         "output_format": body.output_format, "status": "pending", "warnings": [], "traces": [],
     }
     background.add_task(execute_run, str(run.id), "style", state)
     return RunStarted(run_id=run.id, status="pending")
+
+
+@router.post("/projects/{project_id}/style/interpret", response_model=StyleInterpretResponse)
+async def interpret_style(
+    project_id: uuid.UUID,
+    body: StyleInterpretRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Preview how the style source will be interpreted (classify + extract
+    rules) without producing a document. Powers the Style page's detection
+    card and lets the user confirm or override the mode before applying."""
+    if not await db.get(Project, project_id):
+        raise NotFoundError("project not found")
+    style_uri, style_name, _ = await resolve_artifact_uri(
+        db, artifact_id=body.style_artifact_id, document_id=body.style_document_id
+    )
+
+    def _interpret() -> StyleInterpretResponse:
+        from app.agents.nodes.common import load_bytes
+        from app.services.style.guideline_interpreter import (
+            decide_style_mode,
+            extract_style_source_text,
+            interpret_guideline,
+            style_spec_summary,
+        )
+
+        data = load_bytes(style_uri)
+        digest = extract_style_source_text(data, style_name)
+        effective, cls = decide_style_mode(digest, body.mode)
+        spec_dump: dict | None = None
+        notes: list[str] = []
+        palette: dict = {}
+        if effective == "guideline":
+            spec = interpret_guideline(digest)
+            spec_dump = spec.model_dump(exclude_none=True)
+            summary = style_spec_summary(spec)
+            notes = spec.notes
+            palette = spec.colors
+        else:
+            summary = "We'll transplant this document's own visual identity onto your target."
+        return StyleInterpretResponse(
+            effective_kind=effective,
+            detected_kind=cls.kind,
+            confidence=cls.confidence,
+            reason=cls.reason,
+            method=cls.method,
+            summary=summary,
+            spec=spec_dump,
+            notes=notes,
+            palette=palette,
+        )
+
+    return await run_sync(_interpret)
 
 
 @router.post("/projects/{project_id}/flows/compliance", response_model=RunStarted)
