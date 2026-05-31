@@ -31,7 +31,12 @@ _SYSTEM = (
     "two versions.\n"
     "- Prefer calling a tool over guessing. You may call several tools across turns.\n"
     "- Keep answers concise and skimmable. Use Markdown: short paragraphs, '- ' bullets, "
-    "and **bold** for key values. Don't dump raw JSON; explain it.\n\n"
+    "and **bold** for key values. Don't dump raw JSON; explain it.\n"
+    "- COMPLIANCE MODE: if a guideline + audit findings are provided below, you are a "
+    "regulatory compliance assistant. Answer 'where does my document fall short' and "
+    "'how do I fix section X' from the findings context, and call `search_guideline` to "
+    "quote the exact guideline requirement (always cite the section number) and "
+    "`get_document_section` to quote the user's own text. Lead with the most severe gaps.\n\n"
     'Respond with ONE JSON object, either:\n'
     '  {{"action":"tool","tool":"<name>","args":{{...}}}}\n'
     "or, when you can answer:\n"
@@ -46,7 +51,9 @@ def run_chat_agent(
     *,
     subject_uri: str | None = None,
     history: list[dict] | None = None,
-    max_steps: int = 4,
+    guideline_code: str | None = None,
+    compliance_context: str | None = None,
+    max_steps: int = 5,
 ) -> dict[str, Any]:
     steps: list[dict] = []
     if not llm_available():
@@ -56,6 +63,10 @@ def run_chat_agent(
     convo = f"User message: {message}\n"
     if subject_uri:
         convo += f"Subject document uri: {subject_uri}\n"
+    if guideline_code:
+        convo += f"Selected guideline code: {guideline_code}\n"
+    if compliance_context:
+        convo += f"\nCompliance audit context (the user's document audited against the guideline):\n{compliance_context}\n"
     if history:
         convo += "Recent history:\n" + json.dumps(history[-4:], default=str)[:1500] + "\n"
 
@@ -68,6 +79,8 @@ def run_chat_agent(
             args = decision.get("args") or {}
             if subject_uri and "uri" in T.TOOL_ARGS.get(name, []) and "uri" not in args:
                 args["uri"] = subject_uri
+            if guideline_code and "guideline_code" in T.TOOL_ARGS.get(name, []) and "guideline_code" not in args:
+                args["guideline_code"] = guideline_code
             fn = T.TOOLS.get(name)
             if fn is None:
                 convo += f"\n[no such tool: {name}]\n"

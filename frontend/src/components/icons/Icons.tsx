@@ -43,11 +43,12 @@ export function PaintBrushIcon(props: IconProps) {
   );
 }
 
-export function ShieldCheckIcon(props: IconProps) {
+export function ClipboardListIcon(props: IconProps) {
   return (
     <svg {...base} {...props}>
-      <path d="M12 3 4.5 6v6c0 4.5 3 8.4 7.5 9 4.5-.6 7.5-4.5 7.5-9V6L12 3Z" />
-      <path d="m9 12 2.25 2.25L15.75 9.75" />
+      <rect x="8" y="2" width="8" height="4" rx="1" />
+      <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2" />
+      <path d="M12 11h4M12 16h4M8 11h.01M8 16h.01" />
     </svg>
   );
 }
@@ -104,15 +105,6 @@ export function TrendDownIcon(props: IconProps) {
     <svg {...base} {...props}>
       <path d="m3 7 6 6 4-4 8 8" />
       <path d="M14 17h7v-7" />
-    </svg>
-  );
-}
-
-export function CheckCircleIcon(props: IconProps) {
-  return (
-    <svg {...base} {...props}>
-      <circle cx="12" cy="12" r="9" />
-      <path d="m8.5 12 2.5 2.5L15.5 10" />
     </svg>
   );
 }

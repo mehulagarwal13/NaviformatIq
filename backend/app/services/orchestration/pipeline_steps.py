@@ -131,9 +131,12 @@ def build_rewritten_bodies(
             if m.action == MappingAction.FILL:
                 rewritten[slot.slot_id] = source_text
             else:
-                rewritten[slot.slot_id] = rewrite_section(
-                    slot, source_text, domain.glossary, doc_context
-                )
+                from app.services.formatting.text_safe import restore_list_structure
+
+                out = rewrite_section(slot, source_text, domain.glossary, doc_context)
+                # Keep the section a list if the source was one (models sometimes
+                # return bullets as bare lines).
+                rewritten[slot.slot_id] = restore_list_structure(source_text, out)
             sources[slot.slot_id] = (
                 [f"draft#section-{section.index}"] if section else []
             )
@@ -152,6 +155,18 @@ def build_rewritten_bodies(
 # Diff
 # ---------------------------------------------------------------------------
 
+def _section_tables_md(section) -> str:
+    """Render a draft section's tables as markdown rows so they show up in the
+    diff/preview (the renderer recognises ``| a | b |`` rows as a table)."""
+    lines: list[str] = []
+    for grid in (getattr(section, "tables", None) or []):
+        for row in grid:
+            cells = [(c or "").replace("\n", " ").strip() for c in row]
+            lines.append("| " + " | ".join(cells) + " |")
+        lines.append("")
+    return "\n".join(lines).strip()
+
+
 def build_diff(
     fingerprint: TemplateFingerprint,
     draft: DraftStructure,
@@ -166,11 +181,19 @@ def build_diff(
     for slot in fingerprint.heading_hierarchy:
         m = mapping_by_slot.get(slot.slot_id)
         original = ""
+        tables_md = ""
         if m and m.draft_section_idx is not None:
             sec = sections_by_idx.get(m.draft_section_idx)
             if sec:
                 original = sec.text
+                tables_md = _section_tables_md(sec)
         proposed = rewritten.get(slot.slot_id, "")
+        # Append any tables (as markdown) so the preview/edit shows them. The
+        # real table is carried over verbatim at render time, so it appears in
+        # both the original and the proposed view.
+        if tables_md:
+            original = (original + "\n\n" + tables_md).strip() if original else tables_md
+            proposed = (proposed + "\n\n" + tables_md).strip() if proposed else tables_md
         out.append(
             ReviewDiff(
                 slot_id=slot.slot_id,

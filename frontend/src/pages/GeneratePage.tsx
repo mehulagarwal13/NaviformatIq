@@ -3,17 +3,15 @@ import { Link, useNavigate } from "react-router-dom";
 import { WizardLayout } from "@/components/wizard/WizardLayout";
 import { RunProgress } from "@/components/wizard/RunProgress";
 import { DocumentRenderer } from "@/components/wizard/DocumentRenderer";
-import { ArtifactDownloads } from "@/components/wizard/ArtifactDownloads";
 import { NeedsSourcePanel, ErrorPanel } from "@/components/wizard/States";
 import {
-  CheckCircleIcon,
   MagicWandIcon,
   ArrowRightIcon,
   FileTextIcon,
   ExpandIcon,
-  RefreshIcon,
   ToggleIcon,
 } from "@/components/icons/Icons";
+import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip";
 import { useDocument } from "@/context/DocumentContext";
 import { useRun } from "@/lib/useRun";
 import { pathForStep } from "@/lib/stepRouting";
@@ -28,7 +26,7 @@ import { sectionChanged } from "@/lib/docBlocks";
  */
 export function GeneratePage() {
   const navigate = useNavigate();
-  const { source, runId, markComplete, setCurrentStep } = useDocument();
+  const { source, targetVersion, markComplete, setCurrentStep, runId } = useDocument();
   const { run, events, status } = useRun(runId);
 
   const [showHighlights, setShowHighlights] = useState(true);
@@ -81,7 +79,7 @@ export function GeneratePage() {
   const primaryAction =
     status === "done"
       ? {
-          label: "Continue to Export",
+          label: "Export",
           onClick: () => navigate(pathForStep("export")),
         }
       : { label: "Continue", onClick: () => {}, disabled: true };
@@ -152,6 +150,18 @@ export function GeneratePage() {
   ).length;
   const hasContent = sectionCount > 0;
 
+  // Version-aware labels (Generate-New-Version flow). Fall back to the old
+  // "Version 1" / "_v2" wording when no version labels were supplied.
+  const origVersionLabel = source.versionLabel
+    ? `Version ${source.versionLabel}`
+    : "Version 1";
+  const newVersionLabel =
+    targetVersion != null ? `Version ${targetVersion}` : "Updated";
+  const newFileName = source.filename.replace(
+    /(\.[^.]+)$/,
+    `_v${targetVersion ?? 2}$1`
+  );
+
   return (
     <WizardLayout
       activeKey="generate"
@@ -183,8 +193,7 @@ export function GeneratePage() {
     >
       {/* Summary bar */}
       <div className="mb-5 flex flex-col gap-2 rounded-xl bg-brand-50/60 px-4 py-3 text-[13px] text-brand-800 ring-1 ring-inset ring-brand-100 sm:flex-row sm:items-center sm:justify-between">
-        <span className="inline-flex items-center gap-2 font-semibold">
-          <CheckCircleIcon className="h-4 w-4 text-emerald-600" />
+        <span className="font-semibold">
           Document generated successfully — {changeCount} section
           {changeCount !== 1 ? "s" : ""} updated
         </span>
@@ -225,7 +234,7 @@ export function GeneratePage() {
                     {source.filename}
                   </p>
                   <p className="text-[11px] text-ink-500">
-                    Original Document (Version 1)
+                    Original Document ({origVersionLabel})
                   </p>
                 </div>
               </div>
@@ -233,22 +242,29 @@ export function GeneratePage() {
                 <span className="rounded-md bg-brand-100 px-2 py-0.5 text-[11px] font-bold text-brand-700 uppercase">
                   {source.kind.toUpperCase()}
                 </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setExpandedPanel(
-                      expandedPanel === "original" ? null : "original"
-                    )
-                  }
-                  className="nf-btn-ghost p-1.5"
-                  title={
-                    expandedPanel === "original"
-                      ? "Exit fullscreen"
-                      : "Expand panel"
-                  }
-                >
-                  <ExpandIcon className="h-4 w-4" />
-                </button>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedPanel(
+                          expandedPanel === "original" ? null : "original"
+                        )
+                      }
+                      className="nf-btn-ghost p-1.5"
+                      aria-label={
+                        expandedPanel === "original"
+                          ? "Exit fullscreen"
+                          : "Expand panel"
+                      }
+                    >
+                      <ExpandIcon className="h-4 w-4" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {expandedPanel === "original" ? "Exit fullscreen" : "Expand panel"}
+                  </TooltipContent>
+                </Tooltip>
               </div>
             </div>
 
@@ -297,17 +313,14 @@ export function GeneratePage() {
             <div className="flex items-center justify-between border-b border-ink-100 bg-ink-50/40 px-4 py-3">
               <div className="flex items-center gap-3 min-w-0">
                 <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-50 text-emerald-600 ring-1 ring-inset ring-emerald-100">
-                  <CheckCircleIcon className="h-4 w-4" />
+                  <FileTextIcon className="h-4 w-4" />
                 </span>
                 <div className="min-w-0">
                   <p className="text-sm font-semibold text-ink-800 truncate">
-                    {source.filename.replace(
-                      /(\.[^.]+)$/,
-                      "_v2$1"
-                    )}
+                    {newFileName}
                   </p>
                   <p className="text-[11px] text-ink-500">
-                    Updated Document
+                    Updated Document ({newVersionLabel})
                   </p>
                 </div>
               </div>
@@ -315,22 +328,29 @@ export function GeneratePage() {
                 <span className="rounded-md bg-emerald-100 px-2 py-0.5 text-[11px] font-bold text-emerald-700">
                   {changeCount} CHANGES
                 </span>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setExpandedPanel(
-                      expandedPanel === "proposed" ? null : "proposed"
-                    )
-                  }
-                  className="nf-btn-ghost p-1.5"
-                  title={
-                    expandedPanel === "proposed"
-                      ? "Exit fullscreen"
-                      : "Expand panel"
-                  }
-                >
-                  <ExpandIcon className="h-4 w-4" />
-                </button>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedPanel(
+                          expandedPanel === "proposed" ? null : "proposed"
+                        )
+                      }
+                      className="nf-btn-ghost p-1.5"
+                      aria-label={
+                        expandedPanel === "proposed"
+                          ? "Exit fullscreen"
+                          : "Expand panel"
+                      }
+                    >
+                      <ExpandIcon className="h-4 w-4" />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    {expandedPanel === "proposed" ? "Exit fullscreen" : "Expand panel"}
+                  </TooltipContent>
+                </Tooltip>
               </div>
             </div>
 
@@ -344,10 +364,7 @@ export function GeneratePage() {
                   diffs={run.diff}
                   mode="proposed"
                   showHighlights={showHighlights}
-                  filename={source.filename.replace(
-                    /(\.[^.]+)$/,
-                    "_v2$1"
-                  )}
+                  filename={newFileName}
                 />
               ) : (
                 <div className="flex items-center justify-center py-20">
@@ -372,24 +389,6 @@ export function GeneratePage() {
                 </div>
               )}
             </div>
-          </div>
-        )}
-      </div>
-
-      {/* Bottom action bar */}
-      <div className="mt-5 flex items-center justify-between">
-        <button
-          type="button"
-          onClick={() => navigate(pathForStep("review"))}
-          className="nf-btn-ghost"
-        >
-          <RefreshIcon className="h-4 w-4" />
-          Rerun
-        </button>
-
-        {run.artifacts.length > 0 && (
-          <div className="max-w-md">
-            <ArtifactDownloads run={run} />
           </div>
         )}
       </div>

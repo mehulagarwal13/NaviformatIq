@@ -7,7 +7,6 @@ import { SectionDiffView } from "@/components/wizard/DocumentRenderer";
 import {
   SparklesIcon,
   MagicWandIcon,
-  CheckCircleIcon,
   RefreshIcon,
   ArrowRightIcon,
   PencilIcon,
@@ -18,18 +17,14 @@ import {
   ClockIcon,
   InfoIcon,
 } from "@/components/icons/Icons";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
 import { useDocument } from "@/context/DocumentContext";
 import { startRegenerate, resumeRun, ApiError } from "@/lib/api";
 import { useRun } from "@/lib/useRun";
 import { pathForStep } from "@/lib/stepRouting";
 import { sectionChanged } from "@/lib/docBlocks";
-import type { DocProfile, FieldUpdates, ReviewDecisionItem, ReviewDiff, VersionBump } from "@/types/api";
-
-const BUMP_OPTIONS: { value: VersionBump; label: string; hint: string }[] = [
-  { value: "minor", label: "Minor", hint: "2.1 → 2.2" },
-  { value: "major", label: "Major", hint: "2.1 → 3.0" },
-  { value: "none", label: "Keep", hint: "no change" },
-];
+import type { DocProfile, FieldUpdates, ReviewDecisionItem, ReviewDiff } from "@/types/api";
 
 /** Per-section reviewer decision for an EXISTING template section. */
 interface Decision {
@@ -56,12 +51,11 @@ interface NewSection {
  */
 export function ReviewPage() {
   const navigate = useNavigate();
-  const { project, source, secondary, runId, setRunId, markComplete, setCurrentStep } =
+  const { project, source, contextDocs, targetVersion, runId, setRunId, markComplete, setCurrentStep } =
     useDocument();
   const { run, events, status } = useRun(runId);
 
   const [suggestions, setSuggestions] = useState("");
-  const [versionBump, setVersionBump] = useState<VersionBump>("minor");
   const [starting, setStarting] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -92,9 +86,10 @@ export function ReviewPage() {
     try {
       const { run_id } = await startRegenerate(project.id, {
         draft_document_id: source.documentId,
-        template_document_id: secondary?.documentId,
+        context_document_ids: contextDocs.map((d) => d.documentId),
+        target_version: targetVersion != null ? String(targetVersion) : null,
         user_suggestions: suggestions.trim() || null,
-        version_bump: versionBump,
+        version_bump: "minor", // fallback when no explicit target_version
       });
       setRunId(run_id);
     } catch (e) {
@@ -103,7 +98,7 @@ export function ReviewPage() {
     } finally {
       setStarting(false);
     }
-  }, [project, source, secondary, suggestions, versionBump, setRunId]);
+  }, [project, source, contextDocs, targetVersion, suggestions, setRunId]);
 
   const submitReview = useCallback(async () => {
     if (!runId || !run) return;
@@ -174,7 +169,7 @@ export function ReviewPage() {
   const primaryAction =
     status === "hitl"
       ? {
-          label: resuming ? "Generating…" : `Approve & generate (${includedExisting + includedNew})`,
+          label: resuming ? "Generating…" : `Approve`,
           onClick: submitReview,
           disabled: resuming,
         }
@@ -220,30 +215,30 @@ export function ReviewPage() {
               className="w-full resize-y rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm text-ink-800 placeholder:text-ink-400 focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100"
             />
 
-            {/* Version bump selector */}
-            <div className="mt-4">
-              <p className="mb-1.5 text-[12px] font-semibold uppercase tracking-wider text-ink-500">
-                Version update
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {BUMP_OPTIONS.map((o) => (
-                  <button
-                    key={o.value}
-                    type="button"
-                    onClick={() => setVersionBump(o.value)}
-                    className={`flex-1 rounded-lg border px-3 py-2 text-left transition-colors ${
-                      versionBump === o.value
-                        ? "border-brand-400 bg-brand-50/60 ring-1 ring-inset ring-brand-100"
-                        : "border-ink-200 hover:border-ink-300"
-                    }`}
-                  >
-                    <span className="block text-[13px] font-semibold text-ink-800">{o.label}</span>
-                    <span className="block text-[11px] text-ink-500">{o.hint}</span>
-                  </button>
-                ))}
+            {/* Version + prior-version context summary */}
+            <div className="mt-4 rounded-lg bg-ink-50/60 p-3 ring-1 ring-inset ring-ink-100">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-[12px] font-semibold uppercase tracking-wider text-ink-500">
+                  New version
+                </p>
+                <span className="rounded-full bg-brand-50 px-2.5 py-0.5 text-[12px] font-bold text-brand-700 ring-1 ring-inset ring-brand-100">
+                  {targetVersion != null ? `Version ${targetVersion}` : "Auto-bumped"}
+                </span>
               </div>
+              {contextDocs.length > 0 && (
+                <p className="mt-2 text-[11.5px] text-ink-600">
+                  Using {contextDocs.length} earlier version
+                  {contextDocs.length === 1 ? "" : "s"} as context:{" "}
+                  <span className="font-medium text-ink-700">
+                    {contextDocs
+                      .map((d) => (d.versionLabel ? `v${d.versionLabel}` : d.filename))
+                      .join(", ")}
+                  </span>
+                  .
+                </p>
+              )}
               <p className="mt-1.5 text-[11.5px] text-ink-400">
-                We auto-bump the version, refresh the effective date, and add a revision-history
+                We auto-set the version, refresh the effective date, and add a revision-history
                 row — so you don't have to.
               </p>
             </div>
@@ -287,23 +282,19 @@ export function ReviewPage() {
       {/* Already generated (returning to this step). */}
       {runId && status === "done" && (
         <div className="mx-auto max-w-2xl">
-          <div className="nf-card flex flex-col items-center gap-3 p-8 text-center">
+          <Card className="flex flex-col items-center gap-3 p-8 text-center">
             <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600 ring-1 ring-inset ring-emerald-100">
-              <CheckCircleIcon className="h-6 w-6" />
+              <SparklesIcon className="h-6 w-6" />
             </span>
             <h2 className="text-lg font-bold text-ink-800">Revision generated</h2>
             <p className="max-w-md text-sm text-ink-500">
               Your reviewed changes have been applied and the document was rendered.
             </p>
-            <button
-              type="button"
-              onClick={() => navigate(pathForStep("generate"))}
-              className="nf-btn-primary"
-            >
+            <Button onClick={() => navigate(pathForStep("generate"))}>
               View generated document
               <ArrowRightIcon className="h-4 w-4" />
-            </button>
-          </div>
+            </Button>
+          </Card>
         </div>
       )}
 
@@ -422,7 +413,7 @@ function DocumentInsights({
           <ul className="space-y-1.5 text-[12.5px] text-ink-700">
             {reps.map((r, i) => (
               <li key={i} className="flex items-center gap-1.5">
-                <CheckCircleIcon className="h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden />
                 <span className="font-medium text-ink-500">{r.label}:</span>
                 <span className="text-ink-400 line-through">{r.find}</span>
                 <ArrowRightIcon className="h-3 w-3 text-ink-300" />
@@ -431,7 +422,7 @@ function DocumentInsights({
             ))}
             {revision && (
               <li className="flex items-start gap-1.5">
-                <CheckCircleIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-500" />
+                <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" aria-hidden />
                 <span>
                   <span className="font-medium text-ink-500">Revision history:</span> added row{" "}
                   <span className="font-semibold text-ink-800">
@@ -591,9 +582,9 @@ function DiffCard({
             <button
               type="button"
               onClick={() => onEdit(false)}
-              className="nf-btn-ghost ml-auto gap-1 px-2 py-1 text-[12px] text-brand-600"
+              className="nf-btn-ghost ml-auto px-2 py-1 text-[12px] text-brand-600"
             >
-              <CheckCircleIcon className="h-3.5 w-3.5" /> Done editing
+              Done editing
             </button>
           </div>
         </div>

@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import json
 import uuid
+from typing import Optional
 
-from fastapi import APIRouter, BackgroundTasks, Depends
+from fastapi import APIRouter, BackgroundTasks, Depends, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -15,6 +16,7 @@ from app.core.events import get_event_bus
 from app.core.exceptions import BadRequestError, NotFoundError
 from app.deps import get_db, resolve_artifact_uri
 from app.models.artifact import Artifact
+from app.models.compliance import ComplianceFinding, ComplianceReport
 from app.models.project import Project
 from app.models.run import Run
 from app.schemas.api import (
@@ -64,6 +66,21 @@ async def start_regenerate(
         )
     else:
         tpl_uri = draft_uri  # prior version is both structure donor and content
+
+    # Other uploaded versions of the document — loaded read-only so the
+    # generator can reason about what changed across revisions. Best-effort:
+    # a missing/removed context doc is skipped rather than failing the run.
+    context_uris: list[str] = []
+    context_names: list[str] = []
+    for cid in body.context_document_ids:
+        try:
+            c_uri, c_name, _ = await resolve_artifact_uri(db, document_id=cid)
+        except NotFoundError:
+            continue
+        if c_uri != draft_uri:  # never feed the base doc back as its own context
+            context_uris.append(c_uri)
+            context_names.append(c_name)
+
     run = await _new_run(db, project_id, "regenerate", None, body.domain_id, {"draft": str(draft_aid)})
     state = {
         "run_id": str(run.id), "project_id": str(project_id), "flow": "regenerate",
@@ -71,6 +88,9 @@ async def start_regenerate(
         "domain_id": body.domain_id, "output_format": body.output_format,
         "user_suggestions": body.user_suggestions,
         "version_bump": body.version_bump,
+        "target_version": body.target_version,
+        "context_file_uris": context_uris,
+        "context_file_names": context_names,
         "status": "pending", "warnings": [], "traces": [],
     }
     background.add_task(execute_run, str(run.id), "regenerate", state)
@@ -165,28 +185,86 @@ async def start_compliance(
     background: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ):
-    if body.mode not in ("apply", "check"):
-        raise BadRequestError("mode must be 'apply' or 'check'")
+    """Audit a document against a pre-loaded guideline (read-only, multi-dimensional)."""
+    if not body.guideline_id:
+        raise BadRequestError("guideline_id is required for a compliance audit")
     draft_uri, _, draft_aid = await resolve_artifact_uri(
         db, artifact_id=body.draft_artifact_id, document_id=body.draft_document_id
     )
-    if body.template_artifact_id or body.template_document_id:
-        tpl_uri, _, _ = await resolve_artifact_uri(
-            db, artifact_id=body.template_artifact_id, document_id=body.template_document_id
-        )
-    else:
-        tpl_uri = draft_uri
     run = await _new_run(
-        db, project_id, "compliance", body.mode, body.domain_id, {"draft": str(draft_aid)}
+        db,
+        project_id,
+        "compliance",
+        "check",
+        body.domain_id,
+        {"draft": str(draft_aid), "guideline_id": str(body.guideline_id)},
     )
     state = {
-        "run_id": str(run.id), "project_id": str(project_id), "flow": "compliance",
-        "mode": body.mode, "template_file_uri": tpl_uri, "draft_file_uri": draft_uri,
-        "domain_id": body.domain_id, "output_format": body.output_format,
-        "status": "pending", "warnings": [], "traces": [],
+        "run_id": str(run.id),
+        "project_id": str(project_id),
+        "flow": "compliance",
+        "domain_id": body.domain_id,
+        "guideline_id": str(body.guideline_id),
+        "draft_file_uri": draft_uri,
+        "output_format": body.output_format,
+        "dimensions": body.dimensions,
+        "status": "pending",
+        "warnings": [],
+        "traces": [],
     }
     background.add_task(execute_run, str(run.id), "compliance", state)
     return RunStarted(run_id=run.id, status="pending")
+
+
+def _finding_dict(r: ComplianceFinding) -> dict:
+    """Serialize a finding row into the UI shape (frontend uses `section`)."""
+    return {
+        "id": str(r.id),
+        "section": r.section_no,
+        "section_title": r.section_title,
+        "requirement_title": r.requirement_title,
+        "dimension": r.dimension,
+        "status": r.status,
+        "severity": r.severity,
+        "confidence": r.confidence,
+        "evidence": r.evidence,
+        "doc_location": r.doc_location,
+        "rationale": r.rationale,
+        "citation": r.citation,
+        "suggested_fix": r.suggested_fix,
+    }
+
+
+_SEV_RANK = {"critical": 0, "major": 1, "minor": 2, "info": 3}
+
+
+async def _compliance_block(db: AsyncSession, run: Run) -> Optional[dict]:
+    """Assemble the rich ComplianceResult: summary from Run.state, findings from the table."""
+    st = run.state or {}
+    summary = st.get("compliance")
+    if not summary:
+        rep = (
+            await db.execute(select(ComplianceReport).where(ComplianceReport.run_id == run.id))
+        ).scalars().first()
+        if not rep:
+            return None
+        summary = {
+            "overall_score": rep.overall_score,
+            "status_label": rep.status_label,
+            "per_dimension": rep.per_dimension or {},
+            "per_section": rep.per_section or [],
+            "severity_counts": rep.severity_counts or {},
+            "summary": rep.summary,
+            "guideline": None,
+        }
+    rows = (
+        await db.execute(select(ComplianceFinding).where(ComplianceFinding.run_id == run.id))
+    ).scalars().all()
+    findings = sorted(
+        (_finding_dict(r) for r in rows),
+        key=lambda f: (_SEV_RANK.get(f["severity"], 9), f.get("section") or ""),
+    )
+    return {**summary, "findings": findings}
 
 
 @router.get("/flows/{run_id}", response_model=RunDetail)
@@ -198,16 +276,61 @@ async def get_run(run_id: uuid.UUID, db: AsyncSession = Depends(get_db)):
     arts = (
         await db.execute(select(Artifact).where(Artifact.run_id == run_id))
     ).scalars().all()
+
+    compliance = None
+    compliance_score = st.get("compliance_score")
+    flags = st.get("flags") or []
+    if run.flow == "compliance":
+        compliance = await _compliance_block(db, run)
+        if compliance:
+            compliance_score = compliance.get("overall_score")
+            # Back-compat: surface issue findings as legacy flags too.
+            flags = [
+                {"slot_id": f.get("section") or "", "kind": f.get("dimension", ""), "note": f.get("requirement_title", "")}
+                for f in compliance.get("findings", [])
+                if f.get("status") in ("non_compliant", "partial")
+            ]
+
     return RunDetail(
         id=run.id, flow=run.flow, mode=run.mode, status=run.status, domain_id=run.domain_id,
-        diff=st.get("diff") or [], flags=st.get("flags") or [], coverage=st.get("coverage"),
-        compliance_score=st.get("compliance_score"),
+        diff=st.get("diff") or [], flags=flags, coverage=st.get("coverage"),
+        compliance_score=compliance_score,
         traces=st.get("traces") or [], rendered_docx_uri=st.get("rendered_docx_uri"),
         rendered_pdf_uri=st.get("rendered_pdf_uri"), warnings=st.get("warnings") or [],
         error=run.error, artifacts=[ArtifactRead.model_validate(a) for a in arts],
         style_interpretation=st.get("style_interpretation"),
         doc_profile=st.get("doc_profile"), field_updates=st.get("field_updates"),
+        compliance=compliance,
     )
+
+
+@router.get("/flows/{run_id}/findings")
+async def get_findings(
+    run_id: uuid.UUID,
+    dimension: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    status: Optional[str] = Query(None),
+    section: Optional[str] = Query(None),
+    db: AsyncSession = Depends(get_db),
+):
+    """Filterable compliance findings for a run (chat + drill-down)."""
+    if not await db.get(Run, run_id):
+        raise NotFoundError("run not found")
+    stmt = select(ComplianceFinding).where(ComplianceFinding.run_id == run_id)
+    if dimension:
+        stmt = stmt.where(ComplianceFinding.dimension == dimension)
+    if severity:
+        stmt = stmt.where(ComplianceFinding.severity == severity)
+    if status:
+        stmt = stmt.where(ComplianceFinding.status == status)
+    if section:
+        stmt = stmt.where(ComplianceFinding.section_no.startswith(section))
+    rows = (await db.execute(stmt)).scalars().all()
+    findings = sorted(
+        (_finding_dict(r) for r in rows),
+        key=lambda f: (_SEV_RANK.get(f["severity"], 9), f.get("section") or ""),
+    )
+    return {"findings": findings, "count": len(findings)}
 
 
 def _sse(payload: dict) -> str:

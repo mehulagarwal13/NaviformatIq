@@ -18,7 +18,7 @@ import {
 } from "@/components/icons/Icons";
 import { useDocument } from "@/context/DocumentContext";
 import { useWorkflow } from "@/context/WorkflowContext";
-import { getContent, getStyling, ApiError } from "@/lib/api";
+import { getExtract, ApiError } from "@/lib/api";
 import { nextStepPath } from "@/lib/stepRouting";
 import type {
   ContentElement,
@@ -68,11 +68,8 @@ export function ExtractPage() {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    Promise.all([
-      getContent(source.documentId, source.version),
-      getStyling(source.documentId, source.version),
-    ])
-      .then(([c, s]) => {
+    getExtract(source.documentId, source.version)
+      .then(({ content: c, styling: s }) => {
         if (cancelled) return;
         setContent(c);
         setStyling(s);
@@ -159,9 +156,18 @@ export function ExtractPage() {
     );
   }, [content, styling, counts]);
 
+  // While we don't yet have parsed content, the user can't proceed — keep the
+  // footer's primary button present but disabled so "Next" never looks ready
+  // (and clickable) while "Reading document…" is still on screen.
+  const blockedAction = {
+    label: "Continue",
+    onClick: () => {},
+    disabled: true,
+  };
+
   if (!source) {
     return (
-      <WizardLayout activeKey="extract" title="Extraction results">
+      <WizardLayout activeKey="extract" title="Extraction results" primaryAction={blockedAction}>
         <NeedsSourcePanel />
       </WizardLayout>
     );
@@ -169,9 +175,9 @@ export function ExtractPage() {
 
   if (loading && !content) {
     return (
-      <WizardLayout activeKey="extract" title="Extraction results">
+      <WizardLayout activeKey="extract" title="Extraction results" primaryAction={blockedAction}>
         <LoadingPanel
-          title="Extracting document…"
+          title="Reading document…"
           message={`Reading structure and styling from ${source.filename}.`}
         />
       </WizardLayout>
@@ -180,7 +186,7 @@ export function ExtractPage() {
 
   if (error && !content) {
     return (
-      <WizardLayout activeKey="extract" title="Extraction results">
+      <WizardLayout activeKey="extract" title="Extraction results" primaryAction={blockedAction}>
         <ErrorPanel
           title="Extraction failed"
           message={error}

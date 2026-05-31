@@ -102,6 +102,26 @@ async def _handle_snapshot(run_id: str, snap, new_traces: list[dict]) -> None:
                 },
             },
         )
+    elif full.get("flow") == "compliance":
+        await _finalize_compliance(run_id, full)
+        compliance = full.get("compliance") or {}
+        # Drop heavy intermediates so the persisted Run.state stays small —
+        # findings live in compliance_findings; RunDetail rehydrates from there.
+        for k in ("findings", "scores", "guideline_ref", "alignment", "doc_sections", "full_text"):
+            full.pop(k, None)
+        await _set_run(run_id, status="done", state=_jsonable(full), finished_at=_utcnow())
+        await bus.publish(
+            run_id,
+            {
+                "agent": "system",
+                "status": "done",
+                "payload": {
+                    "overall_score": compliance.get("overall_score"),
+                    "severity_counts": compliance.get("severity_counts"),
+                    "rendered_pdf_uri": full.get("rendered_pdf_uri"),
+                },
+            },
+        )
     else:
         await _finalize(run_id, full)
         await _set_run(run_id, status="done", state=_jsonable(full), finished_at=_utcnow())
@@ -167,6 +187,79 @@ async def _finalize(run_id: str, full: dict[str, Any]) -> None:
             },
             created_by_run_id=uuid.UUID(run_id),
         ))
+        await s.commit()
+
+
+async def _finalize_compliance(run_id: str, full: dict[str, Any]) -> None:
+    """Persist compliance findings + the report rollup + report artifacts."""
+    from app.models.compliance import ComplianceFinding, ComplianceReport
+
+    pid = full.get("project_id")
+    findings = full.get("findings") or []
+    compliance = full.get("compliance") or {}
+    report_uris = full.get("report_uris") or {}
+    gid = full.get("guideline_id")
+
+    _KINDS = {
+        "docx": ("compliance_report_docx", DOCX_MIME),
+        "pdf": ("compliance_report_pdf", PDF_MIME),
+        "json": ("compliance_report_json", "application/json"),
+        "csv": ("compliance_report_csv", "text/csv"),
+    }
+    sm = get_sessionmaker()
+    async with sm() as s:
+        for f in findings:
+            req_id = f.get("requirement_id")
+            s.add(
+                ComplianceFinding(
+                    run_id=uuid.UUID(run_id),
+                    requirement_id=uuid.UUID(req_id) if req_id else None,
+                    section_no=f.get("section_no"),
+                    section_title=f.get("section_title"),
+                    requirement_title=f.get("requirement_title", ""),
+                    dimension=f.get("dimension", "content"),
+                    status=f.get("status", "non_compliant"),
+                    severity=f.get("severity", "major"),
+                    confidence=float(f.get("confidence") or 0.0),
+                    evidence=f.get("evidence"),
+                    doc_location=f.get("doc_location"),
+                    rationale=f.get("rationale"),
+                    citation=f.get("citation"),
+                    suggested_fix=f.get("suggested_fix"),
+                )
+            )
+        art_ids: dict[str, Any] = {}
+        for fmt, uri in (report_uris or {}).items():
+            if not uri or fmt not in _KINDS:
+                continue
+            kind, mime = _KINDS[fmt]
+            a = Artifact(
+                project_id=uuid.UUID(pid) if pid else None,
+                run_id=uuid.UUID(run_id),
+                uri=uri,
+                kind=kind,
+                filename=f"compliance-report.{fmt}",
+                mime=mime,
+            )
+            s.add(a)
+            await s.flush()
+            art_ids[fmt] = a.id
+        s.add(
+            ComplianceReport(
+                run_id=uuid.UUID(run_id),
+                guideline_id=uuid.UUID(gid) if gid else None,
+                overall_score=float(compliance.get("overall_score") or 0.0),
+                status_label=compliance.get("status_label"),
+                per_dimension=compliance.get("per_dimension") or {},
+                per_section=compliance.get("per_section") or [],
+                severity_counts=compliance.get("severity_counts") or {},
+                summary=compliance.get("summary"),
+                docx_artifact_id=art_ids.get("docx"),
+                pdf_artifact_id=art_ids.get("pdf"),
+                json_artifact_id=art_ids.get("json"),
+                csv_artifact_id=art_ids.get("csv"),
+            )
+        )
         await s.commit()
 
 

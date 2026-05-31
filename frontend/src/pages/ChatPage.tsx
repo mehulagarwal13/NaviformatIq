@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useLocation } from "react-router-dom";
 import { WizardLayout } from "@/components/wizard/WizardLayout";
 import { NeedsSourcePanel } from "@/components/wizard/States";
 import {
@@ -6,11 +7,14 @@ import {
   MessageSquareIcon,
   SendIcon,
   SparklesIcon,
+  ClipboardListIcon,
   RefreshIcon,
 } from "@/components/icons/Icons";
 import { useDocument } from "@/context/DocumentContext";
-import { createChatSession, postChatMessage, ApiError } from "@/lib/api";
+import { useWorkflow } from "@/context/WorkflowContext";
+import { createChatSession, postChatMessage, getGuideline, ApiError } from "@/lib/api";
 import { parseBlocks } from "@/lib/docBlocks";
+import type { GuidelineDetail } from "@/types/api";
 
 interface ChatMessage {
   id: string;
@@ -27,6 +31,13 @@ const SUGGESTED_PROMPTS = [
   "What would change if I generate a new version?",
 ];
 
+const COMPLIANCE_PROMPTS = [
+  "Where does my document fall short of the guideline?",
+  "What are my critical findings and why?",
+  "How do I fix the sections with the lowest scores?",
+  "Which required sections are missing?",
+];
+
 /** Friendly labels for the tool steps the agent reports. */
 const TOOL_LABELS: Record<string, string> = {
   profile_document: "Profiled document",
@@ -38,13 +49,25 @@ const TOOL_LABELS: Record<string, string> = {
   apply_styling_to_content: "Applied styling",
   transfer_style_between_docs: "Transferred style",
   retrieve_domain_context: "Searched references",
+  search_guideline: "Cited the guideline",
+  get_document_section: "Quoted your document",
 };
 
 function stepLabel(step: Record<string, unknown>): string {
   const v = (step.tool ?? step.name ?? step.action ?? step.type) as
     | string
     | undefined;
-  return (v && TOOL_LABELS[v]) || v || "step";
+  const base = (v && TOOL_LABELS[v]) || v || "step";
+  // For guideline citations, surface the section numbers retrieved.
+  if (v === "search_guideline") {
+    const result = step.result as { passages?: { section?: string }[] } | undefined;
+    const secs = (result?.passages ?? [])
+      .map((p) => p.section)
+      .filter(Boolean)
+      .slice(0, 3);
+    if (secs.length) return `${base} §${secs.join(", §")}`;
+  }
+  return base;
 }
 
 /* ── Markdown-lite rendering (bullets, numbers, **bold**, `code`) ─────────── */
@@ -110,14 +133,19 @@ function MarkdownLite({ text }: { text: string }) {
  * and the tool steps it took.
  */
 export function ChatPage() {
-  const { project, source, markComplete, setCurrentStep } = useDocument();
+  const { project, source, runId, guidelineId, markComplete, setCurrentStep } = useDocument();
+  const { selectedWorkflow } = useWorkflow();
+  const location = useLocation();
+  const isCompliance = selectedWorkflow === "compliance-check";
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
+  const [guideline, setGuideline] = useState<GuidelineDetail | null>(null);
   const scrollerRef = useRef<HTMLDivElement | null>(null);
   const createdRef = useRef(false);
+  const prefillRef = useRef(false);
   const idRef = useRef(0);
   const nextId = () => `m_${idRef.current++}`;
 
@@ -126,6 +154,21 @@ export function ChatPage() {
     setCurrentStep("chat");
   }, [setCurrentStep]);
 
+  // Load the bound guideline (for the context panel + greeting).
+  useEffect(() => {
+    if (!guidelineId) return;
+    getGuideline(guidelineId).then(setGuideline).catch(() => {});
+  }, [guidelineId]);
+
+  // Prefill the composer when arriving from a finding's "Ask about this".
+  useEffect(() => {
+    const prefill = (location.state as { prefill?: string } | null)?.prefill;
+    if (prefill && !prefillRef.current) {
+      prefillRef.current = true;
+      setInput(prefill);
+    }
+  }, [location.state]);
+
   // Create the session once the document is known.
   useEffect(() => {
     if (!source || createdRef.current) return;
@@ -133,7 +176,9 @@ export function ChatPage() {
     createChatSession({
       project_id: project?.id,
       subject_document_id: source.documentId,
-      title: `Chat · ${source.filename}`,
+      subject_run_id: runId ?? undefined,
+      guideline_id: guidelineId ?? undefined,
+      title: isCompliance ? `Compliance · ${source.filename}` : `Chat · ${source.filename}`,
     })
       .then((s) => {
         setSessionId(s.id);
@@ -141,7 +186,9 @@ export function ChatPage() {
           {
             id: nextId(),
             role: "assistant",
-            content: `Ask me anything about ${source.filename}. I'll use its content to answer.`,
+            content: isCompliance
+              ? `I can explain your compliance findings and how to fix them, grounded in the guideline and your document. Ask away.`
+              : `Ask me anything about ${source.filename}. I'll use its content to answer.`,
           },
         ]);
       })
@@ -149,7 +196,7 @@ export function ChatPage() {
         createdRef.current = false;
         setSessionError(e instanceof ApiError ? e.message : (e as Error).message);
       });
-  }, [source, project]);
+  }, [source, project, runId, guidelineId, isCompliance]);
 
   useEffect(() => {
     scrollerRef.current?.scrollTo({
@@ -168,6 +215,8 @@ export function ChatPage() {
       const res = await postChatMessage(sessionId, {
         message: msg,
         subject_document_id: source?.documentId,
+        subject_run_id: runId ?? undefined,
+        guideline_id: guidelineId ?? undefined,
       });
       setMessages((m) => [
         ...m,
@@ -237,7 +286,7 @@ export function ChatPage() {
 
             <div className="border-t border-ink-100 p-4">
               <div className="mb-2 flex flex-wrap gap-1.5">
-                {SUGGESTED_PROMPTS.map((p) => (
+                {(isCompliance ? COMPLIANCE_PROMPTS : SUGGESTED_PROMPTS).map((p) => (
                   <button
                     key={p}
                     type="button"
@@ -301,10 +350,24 @@ export function ChatPage() {
                 <p className="text-[11px] text-ink-500">{source.kind.toUpperCase()} · grounding source</p>
               </div>
             </div>
+            {guideline && (
+              <div className="mt-2 flex items-center gap-3 rounded-lg bg-ink-50/60 px-3 py-2.5">
+                <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-white text-brand-500 ring-1 ring-ink-100">
+                  <ClipboardListIcon className="h-4 w-4" />
+                </span>
+                <div className="min-w-0">
+                  <p className="truncate text-[13px] font-semibold text-ink-800">
+                    {guideline.code} — {guideline.title}
+                  </p>
+                  <p className="text-[11px] text-ink-500">Audited against this guideline</p>
+                </div>
+              </div>
+            )}
             <p className="mt-3 inline-flex items-start gap-1.5 text-[12px] text-ink-500">
               <SparklesIcon className="mt-0.5 h-3.5 w-3.5 shrink-0 text-brand-500" />
-              The assistant reads your document to answer. Responses may cite the
-              tools it used.
+              {isCompliance
+                ? "Answers are grounded in the guideline and your findings, and cite the sections used."
+                : "The assistant reads your document to answer. Responses may cite the tools it used."}
             </p>
           </div>
         </aside>

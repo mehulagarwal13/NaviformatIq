@@ -11,7 +11,6 @@ import { WizardLayout } from "@/components/wizard/WizardLayout";
 import {
   CloudUploadIcon,
   FileTextIcon,
-  CheckCircleIcon,
   XCircleIcon,
   TrashIcon,
   InfoIcon,
@@ -22,8 +21,16 @@ import { useDocument, type DocRef } from "@/context/DocumentContext";
 import { useWorkflow } from "@/context/WorkflowContext";
 import { formatBytes } from "@/lib/format";
 import { pathForStep } from "@/lib/stepRouting";
-import { createProject, uploadDocument, ApiError } from "@/lib/api";
+import {
+  createProject,
+  uploadDocument,
+  listDomains,
+  listGuidelines,
+  ApiError,
+} from "@/lib/api";
+import { ClipboardListIcon } from "@/components/icons/Icons";
 import type { FileKind } from "@/types/workflow";
+import type { DomainRead, Guideline } from "@/types/api";
 
 const ACCEPTED_EXTENSIONS = [".pdf", ".docx"];
 const ACCEPTED_MIME = [
@@ -60,6 +67,13 @@ function kindFor(raw: File): FileKind {
   return raw.name.toLowerCase().endsWith(".pdf") ? "pdf" : "docx";
 }
 
+/** Parse a user-entered version label ("9", "v2", "Version 3") to a number. */
+function versionNum(label: string): number {
+  const m = String(label).match(/\d+/);
+  const n = m ? parseInt(m[0], 10) : 0;
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 let nextId = 1;
 
 /**
@@ -78,19 +92,50 @@ export function UploadPage() {
     project,
     source,
     secondary,
+    domainId,
+    guidelineId,
+    targetVersion,
     setProject,
     setSource,
     setSecondary,
+    setContextDocs,
+    setTargetVersion,
     setRunId,
+    setDomainId,
+    setGuidelineId,
     markComplete,
     setCurrentStep,
     reset,
   } = useDocument();
 
+  const isCompliance = selectedWorkflow === "compliance-check";
+  const isSecondVersion = selectedWorkflow === "second-version";
+
   // Track current step for resume-on-reopen
   useEffect(() => {
     setCurrentStep("upload");
   }, [setCurrentStep]);
+
+  // Compliance: load domains + pre-loaded guidelines for the selector.
+  const [domains, setDomains] = useState<DomainRead[]>([]);
+  const [guidelines, setGuidelines] = useState<Guideline[]>([]);
+  useEffect(() => {
+    if (!isCompliance) return;
+    listDomains().then(setDomains).catch(() => {});
+    if (!domainId) setDomainId("pharma");
+  }, [isCompliance, domainId, setDomainId]);
+  useEffect(() => {
+    if (!isCompliance || !domainId) return;
+    listGuidelines(domainId)
+      .then((gs) => {
+        setGuidelines(gs);
+        if (gs.length && !guidelineId) {
+          const e3 = gs.find((g) => g.code === "ICH-E3");
+          setGuidelineId((e3 ?? gs[0]).id);
+        }
+      })
+      .catch(() => {});
+  }, [isCompliance, domainId, guidelineId, setGuidelineId]);
 
   const [files, setFiles] = useState<UploadedFile[]>([]);
   const [globalError, setGlobalError] = useState<string | null>(null);
@@ -138,14 +183,60 @@ export function UploadPage() {
     }
   }, [source, secondary, files.length]);
 
-  // Create the project once, lazily, and reuse it for all uploads.
+  // Generate-New-Version: derive the base document, context versions and target
+  // version from ALL uploads. The highest-numbered version is the one we
+  // revise; the rest are read-only context (what changed across revisions); the
+  // new document is numbered max(version) + 1. Re-runs whenever a file is added,
+  // removed, or has its version edited.
+  useEffect(() => {
+    if (!isSecondVersion) return;
+    const uploaded = files.filter((f) => f.ref != null);
+    if (uploaded.length === 0) return; // removeFile clears state when emptied
+    const ranked = [...uploaded].sort(
+      (a, b) => versionNum(b.version) - versionNum(a.version)
+    );
+    const base = ranked[0];
+    const maxV = versionNum(base.version);
+    setSource({ ...(base.ref as DocRef), versionLabel: base.version });
+    setContextDocs(
+      ranked.slice(1).map((f) => ({ ...(f.ref as DocRef), versionLabel: f.version }))
+    );
+    setTargetVersion(maxV > 0 ? maxV + 1 : null);
+    markComplete("upload");
+    // A fresh upload supersedes any earlier run for this project.
+    if (uploaded.some((f) => f.file != null)) setRunId(null);
+  }, [
+    files,
+    isSecondVersion,
+    setSource,
+    setContextDocs,
+    setTargetVersion,
+    markComplete,
+    setRunId,
+  ]);
+
+  // Create the project once, lazily, and reuse it for all uploads. When several
+  // files are dropped at once, each schedules its own uploadFile → ensureProject;
+  // guarding on `project` alone races because setProject is async, so the first
+  // caller to miss the guard caches its in-flight promise and the rest await it.
+  // A failed creation clears the ref so it can be retried instead of caching the
+  // rejection forever.
+  const projectPromiseRef = useRef<Promise<{ id: string; name: string }> | null>(null);
   const ensureProject = useCallback(async (): Promise<{ id: string; name: string }> => {
     if (project) return project;
-    const name = `Document workflow · ${new Date().toLocaleDateString()}`;
-    const p = await createProject(name, { flow_hint: selectedWorkflow ?? undefined });
-    const created = { id: p.id, name: p.name };
-    setProject(created);
-    return created;
+    if (!projectPromiseRef.current) {
+      projectPromiseRef.current = (async () => {
+        const name = `Document workflow · ${new Date().toLocaleDateString()}`;
+        const p = await createProject(name, { flow_hint: selectedWorkflow ?? undefined });
+        const created = { id: p.id, name: p.name };
+        setProject(created);
+        return created;
+      })().catch((e) => {
+        projectPromiseRef.current = null;
+        throw e;
+      });
+    }
+    return projectPromiseRef.current;
   }, [project, selectedWorkflow, setProject]);
 
   const uploadFile = useCallback(
@@ -182,13 +273,18 @@ export function UploadPage() {
           )
         );
 
-        // Set context based on document version
-        if (isV1) {
-          setSource(ref);
-          setRunId(null);
-          markComplete("upload");
-        } else if (isV2) {
-          setSecondary(ref);
+        // Assign roles. The Generate-New-Version flow has no primary/secondary
+        // split — its source, context versions and target version are derived
+        // from all uploads together (see the effect below), so skip per-file
+        // role assignment here.
+        if (!isSecondVersion) {
+          if (isV1) {
+            setSource(ref);
+            setRunId(null);
+            markComplete("upload");
+          } else if (isV2) {
+            setSecondary(ref);
+          }
         }
       } catch (e) {
         const msg =
@@ -202,7 +298,7 @@ export function UploadPage() {
         );
       }
     },
-    [ensureProject, markComplete, setRunId, setSecondary, setSource]
+    [ensureProject, isSecondVersion, markComplete, setRunId, setSecondary, setSource]
   );
 
   const handleFiles = useCallback(
@@ -246,6 +342,18 @@ export function UploadPage() {
   const removeFile = (id: string) => {
     const file = files.find((f) => f.id === id);
     setFiles((prev) => prev.filter((f) => f.id !== id));
+    if (isSecondVersion) {
+      // The derive-effect re-ranks the remaining uploads; only the "removed the
+      // last file" case needs explicit clearing (the effect no-ops when empty).
+      const remaining = files.filter((f) => f.id !== id && f.ref != null);
+      if (remaining.length === 0) {
+        setSource(null);
+        setContextDocs([]);
+        setTargetVersion(null);
+        setRunId(null);
+      }
+      return;
+    }
     // Clear context if removing
     if (file?.ref) {
       const vTrim = file.version.trim().toLowerCase();
@@ -265,6 +373,8 @@ export function UploadPage() {
     setFiles((prev) =>
       prev.map((f) => (f.id === id ? { ...f, version } : f))
     );
+    // Generate-New-Version re-ranks via the derive-effect on this files change.
+    if (isSecondVersion) return;
     // Re-assign context refs based on new version
     const file = files.find((f) => f.id === id);
     if (file?.ref) {
@@ -300,6 +410,12 @@ export function UploadPage() {
     return (v === "2" || v === "v2" || v === "version 2") && f.ref != null;
   });
   const anyUploading = files.some((f) => f.uploading);
+  const uploadedCount = files.filter((f) => f.ref != null).length;
+  // Highest version among uploaded files — that file is the one we revise.
+  const maxVersionNum = Math.max(
+    0,
+    ...files.filter((f) => f.ref != null).map((f) => versionNum(f.version))
+  );
 
   return (
     <WizardLayout
@@ -308,12 +424,19 @@ export function UploadPage() {
       subtitle={
         selectedWorkflow === "style-update"
           ? "Upload your Target Document (Raw) and your Style Template for formatting."
-          : "Upload your documents and tag each with its document version for processing."
+          : isCompliance
+            ? "Upload the document to audit and choose the guideline to check it against."
+            : "Upload the version you want to revise. Add older versions too (optional) — they're used as context for what changed."
       }
       primaryAction={{
-        label: "Continue to Extract",
+        label: "Extract",
         onClick: () => navigate(pathForStep("extract")),
-        disabled: !hasSource || (selectedWorkflow === "style-update" && !hasTemplate) || anyUploading,
+        disabled: isSecondVersion
+          ? uploadedCount === 0 || anyUploading
+          : !hasSource ||
+            (selectedWorkflow === "style-update" && !hasTemplate) ||
+            (isCompliance && !guidelineId) ||
+            anyUploading,
       }}
     >
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-5">
@@ -402,7 +525,9 @@ export function UploadPage() {
               <p className="mt-0.5 text-xs text-ink-500">
                 {selectedWorkflow === "style-update"
                   ? "Label the raw target and the style template — the template can be an example document to copy, or a formatting guideline that describes the rules"
-                  : "Specify the document version for each uploaded file"}
+                  : isSecondVersion
+                    ? "Tag each file with its version number. The highest is revised; the rest add context."
+                    : "Specify the document version for each uploaded file"}
               </p>
             </header>
 
@@ -437,8 +562,8 @@ export function UploadPage() {
                             {f.kind.toUpperCase()} · {formatBytes(f.size)}
                           </span>
                           {f.ref && (
-                            <span className="inline-flex items-center gap-1 text-xs text-emerald-700">
-                              <CheckCircleIcon className="h-3 w-3" />
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
+                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden />
                               Uploaded
                             </span>
                           )}
@@ -517,7 +642,7 @@ export function UploadPage() {
                           </p>
                         )}
                         {selectedWorkflow !== "style-update" && (
-                          <div className="relative max-w-[200px]">
+                          <div className="max-w-[220px]">
                             <input
                               type="text"
                               value={f.version}
@@ -525,6 +650,20 @@ export function UploadPage() {
                               placeholder="e.g. 1, 2, 3"
                               className="w-full rounded-lg border border-ink-200 bg-white py-1.5 px-3 text-sm font-medium text-ink-700 outline-none transition-colors focus:border-brand-500 focus:ring-2 focus:ring-brand-100"
                             />
+                            {isSecondVersion && maxVersionNum > 0 && (
+                              <p className="mt-1.5 text-[11px] leading-snug text-ink-400">
+                                {versionNum(f.version) === maxVersionNum ? (
+                                  <>
+                                    Latest version — this is the one we'll revise
+                                    {targetVersion != null
+                                      ? `. New document will be version ${targetVersion}.`
+                                      : "."}
+                                  </>
+                                ) : (
+                                  "Earlier version — used as context only."
+                                )}
+                              </p>
+                            )}
                           </div>
                         )}
                       </div>
@@ -535,6 +674,18 @@ export function UploadPage() {
             )}
           </section>
 
+          {/* Compliance: domain + pre-loaded guideline selector */}
+          {isCompliance && (
+            <ComplianceTargetCard
+              domains={domains}
+              guidelines={guidelines}
+              domainId={domainId ?? "pharma"}
+              guidelineId={guidelineId}
+              onDomain={setDomainId}
+              onGuideline={setGuidelineId}
+            />
+          )}
+
           {/* Status info */}
           <section className="nf-card p-5">
             <header className="mb-3">
@@ -543,47 +694,69 @@ export function UploadPage() {
               </p>
             </header>
             <ul className="space-y-2.5">
-              <StatusRow
-                ok={hasSource}
-                label={selectedWorkflow === "style-update" ? "Target File (Raw)" : "Version 1 (Primary)"}
-                detail={
-                  hasSource
-                    ? files.find((f) => {
-                        const v = f.version.trim().toLowerCase();
-                        return v === "1" || v === "v1" || v === "version 1";
-                      })?.name ?? "Uploaded"
-                    : selectedWorkflow === "style-update"
-                      ? "Label a file as Target File"
-                      : "Label at least one file as Version 1"
-                }
-              />
-              {selectedWorkflow === "style-update" && (
-                <StatusRow
-                  ok={hasTemplate}
-                  label="Style Template"
-                  detail={
-                    hasTemplate
-                      ? files.find((f) => {
-                          const v = f.version.trim().toLowerCase();
-                          return v === "2" || v === "v2" || v === "version 2";
-                        })?.name ?? "Uploaded"
-                      : "Label the template file as Style Template"
-                  }
-                />
-              )}
-              {selectedWorkflow !== "style-update" && (
-                <StatusRow
-                  ok={hasTemplate}
-                  label="Version 2 (Secondary)"
-                  detail={
-                    hasTemplate
-                      ? files.find((f) => {
-                          const v = f.version.trim().toLowerCase();
-                          return v === "2" || v === "v2" || v === "version 2";
-                        })?.name ?? "Uploaded"
-                      : "Optional secondary document"
-                  }
-                />
+              {isSecondVersion ? (
+                <>
+                  <StatusRow
+                    ok={uploadedCount > 0}
+                    label="Document"
+                    detail={
+                      uploadedCount > 0
+                        ? `${uploadedCount} version${uploadedCount === 1 ? "" : "s"} uploaded`
+                        : "Upload the version to revise"
+                    }
+                  />
+                  <StatusRow
+                    ok={targetVersion != null}
+                    label="New version"
+                    detail={
+                      targetVersion != null
+                        ? `Will be generated as version ${targetVersion}`
+                        : "Tag each file with a version number"
+                    }
+                  />
+                </>
+              ) : (
+                <>
+                  <StatusRow
+                    ok={hasSource}
+                    label={selectedWorkflow === "style-update" ? "Target File (Raw)" : "Document"}
+                    detail={
+                      hasSource
+                        ? files.find((f) => {
+                            const v = f.version.trim().toLowerCase();
+                            return v === "1" || v === "v1" || v === "version 1";
+                          })?.name ?? "Uploaded"
+                        : selectedWorkflow === "style-update"
+                          ? "Label a file as Target File"
+                          : "Upload a document"
+                    }
+                  />
+                  {selectedWorkflow === "style-update" && (
+                    <StatusRow
+                      ok={hasTemplate}
+                      label="Style Template"
+                      detail={
+                        hasTemplate
+                          ? files.find((f) => {
+                              const v = f.version.trim().toLowerCase();
+                              return v === "2" || v === "v2" || v === "version 2";
+                            })?.name ?? "Uploaded"
+                          : "Label the template file as Style Template"
+                      }
+                    />
+                  )}
+                  {isCompliance && (
+                    <StatusRow
+                      ok={!!guidelineId}
+                      label="Guideline"
+                      detail={
+                        guidelineId
+                          ? guidelines.find((g) => g.id === guidelineId)?.code ?? "Selected"
+                          : "Pick a guideline to audit against"
+                      }
+                    />
+                  )}
+                </>
               )}
               <StatusRow
                 ok={!!project}
@@ -602,6 +775,7 @@ export function UploadPage() {
               type="button"
               onClick={() => {
                 setFiles([]);
+                projectPromiseRef.current = null;
                 reset();
               }}
               className="nf-btn-ghost w-full justify-center text-rose-600 hover:bg-rose-50 hover:text-rose-700"
@@ -631,16 +805,97 @@ function StatusRow({
     <li className="flex items-start gap-3 rounded-lg bg-ink-50/60 px-3 py-2">
       <span
         className={`mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full ${
-          ok ? "bg-emerald-100 text-emerald-700" : "bg-ink-200 text-ink-500"
+          ok ? "bg-emerald-100" : "bg-ink-200"
         }`}
       >
-        {ok ? <CheckCircleIcon className="h-3.5 w-3.5" /> : <InfoIcon className="h-3.5 w-3.5" />}
+        <span
+          className={`h-2 w-2 rounded-full ${ok ? "bg-emerald-600" : "bg-ink-400"}`}
+          aria-hidden
+        />
       </span>
       <div className="min-w-0">
         <p className="text-[13px] font-semibold text-ink-800">{label}</p>
         <p className="truncate text-[12px] text-ink-500">{detail}</p>
       </div>
     </li>
+  );
+}
+
+/* ── Compliance: domain + pre-loaded guideline selector ─────────────────── */
+
+function ComplianceTargetCard({
+  domains,
+  guidelines,
+  domainId,
+  guidelineId,
+  onDomain,
+  onGuideline,
+}: {
+  domains: DomainRead[];
+  guidelines: Guideline[];
+  domainId: string;
+  guidelineId: string | null;
+  onDomain: (id: string) => void;
+  onGuideline: (id: string) => void;
+}) {
+  const selected = guidelines.find((g) => g.id === guidelineId) ?? null;
+  const selectCls =
+    "w-full rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm text-ink-800 focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100";
+  const labelCls = "mb-1.5 block text-[12px] font-semibold uppercase tracking-wider text-ink-500";
+  return (
+    <section className="nf-card p-5">
+      <header className="mb-4 flex items-center gap-2">
+        <ClipboardListIcon className="h-4 w-4 text-brand-500" />
+        <h3 className="text-sm font-bold text-ink-800">Audit target</h3>
+      </header>
+
+      <label htmlFor="cmp-domain" className={labelCls}>Domain</label>
+      <select id="cmp-domain" value={domainId} onChange={(e) => onDomain(e.target.value)} className={selectCls}>
+        {domains.length === 0 && <option value="pharma">Pharma</option>}
+        {domains.map((d) => (
+          <option key={d.slug} value={d.slug}>{d.name}</option>
+        ))}
+      </select>
+
+      <label htmlFor="cmp-guideline" className={`${labelCls} mt-4`}>Guideline</label>
+      <select
+        id="cmp-guideline"
+        value={guidelineId ?? ""}
+        onChange={(e) => onGuideline(e.target.value)}
+        className={selectCls}
+        disabled={guidelines.length === 0}
+      >
+        {guidelines.length === 0 && <option value="">No guidelines available</option>}
+        {guidelines.map((g) => (
+          <option key={g.id} value={g.id}>
+            {g.code} — {g.title}
+          </option>
+        ))}
+      </select>
+
+      {selected && (
+        <div className="mt-3 space-y-2">
+          {selected.version && (
+            <p className="text-[12px] text-ink-500">{selected.version}</p>
+          )}
+          <div className="flex flex-wrap gap-1.5">
+            {(selected.dimension_coverage ?? []).map((d) => (
+              <span
+                key={d}
+                className="rounded-full bg-ink-50 px-2 py-0.5 text-[10px] font-semibold capitalize text-ink-600 ring-1 ring-inset ring-ink-100"
+              >
+                {d}
+              </span>
+            ))}
+            {selected.requirement_count != null && (
+              <span className="rounded-full bg-brand-50 px-2 py-0.5 text-[10px] font-semibold text-brand-700 ring-1 ring-inset ring-brand-100">
+                {selected.requirement_count} requirements
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+    </section>
   );
 }
 

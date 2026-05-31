@@ -23,6 +23,9 @@ class MemoryVectorStore:
     def ensure_collection(self, collection: str, dim: int) -> None:
         self._data.setdefault(collection, [])
 
+    def drop_collection(self, collection: str) -> None:
+        self._data.pop(collection, None)
+
     def upsert_sync(self, *, collection: str, records: list[VectorRecord]) -> None:
         bucket = self._data.setdefault(collection, [])
         by_id = {r.id: r for r in bucket}

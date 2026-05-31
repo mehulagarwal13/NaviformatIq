@@ -10,6 +10,50 @@ from __future__ import annotations
 from typing import Any, TypedDict
 
 
+class ComplianceState(TypedDict, total=False):
+    """State for the read-only compliance audit graph (Flow: compliance).
+
+    Audits a user document against a pre-loaded guideline across five dimensions
+    (content/structure/formatting/style/tone). JSON-serialisable channels only.
+    """
+    # ── identity / routing ──
+    run_id: str
+    project_id: str
+    flow: str                       # always "compliance"
+    domain_id: str | None
+    guideline_id: str | None
+    draft_file_uri: str | None
+    output_format: str              # docx | pdf
+    dimensions: list[str] | None    # subset to check; None/empty = all five
+
+    # ── extracted user document ──
+    doc_sections: list[dict]        # [{index, heading, level, text, page_range}]
+    doc_meta: dict | None           # {page_count, title, source_type, ...}
+    full_text: str | None
+
+    # ── guideline (loaded from Neon + Qdrant) ──
+    guideline_ref: dict | None      # {id, code, title, version, collection, sections, requirements}
+
+    # ── alignment doc↔guideline ──
+    alignment: dict | None          # {section_no: {doc_idx, heading, text, score, pages}}
+
+    # ── results ──
+    findings: list[dict]            # UI-shaped finding dicts (persisted to table)
+    scores: dict | None             # {overall_score, per_dimension, per_section, severity_counts, status_label}
+    summary: str | None
+    compliance: dict | None         # assembled ComplianceResult summary (no findings array)
+    report_uris: dict | None        # {docx, pdf, json, csv}
+    rendered_docx_uri: str | None
+    rendered_pdf_uri: str | None
+
+    # ── tracking ──
+    traces: list[dict]
+    current_agent: str
+    status: str
+    warnings: list[str]
+    error: str | None
+
+
 class DocuMorphState(TypedDict, total=False):
     # ── identity / routing ──
     run_id: str
@@ -28,7 +72,10 @@ class DocuMorphState(TypedDict, total=False):
     style_source_mode: str          # F2: auto | guideline | example
     style_interpretation: dict | None  # F2: what the style source was detected as + applied
     user_suggestions: str | None    # F1 free-text change requests
-    version_bump: str               # F1: minor | major | none
+    version_bump: str               # F1: minor | major | none (fallback)
+    target_version: str | None      # F1: explicit new version (max uploaded + 1)
+    context_file_uris: list[str] | None    # F1: prior versions, context-only
+    context_file_names: list[str] | None   # F1: their filenames (for the digest)
 
     template_format: str | None
     draft_format: str | None

@@ -15,6 +15,8 @@ import type {
   DomainRead,
   ExportItem,
   ExportManifest,
+  Guideline,
+  GuidelineDetail,
   ProjectDetail,
   ProjectRead,
   RegenerateRequest,
@@ -106,6 +108,7 @@ export function updateProject(
     status?: string;
     current_step?: string;
     completion?: Record<string, boolean>;
+    meta?: Record<string, unknown>;
   }
 ): Promise<ProjectRead> {
   return request<ProjectRead>(`/projects/${projectId}`, {
@@ -160,6 +163,20 @@ export function getStyling(
   );
 }
 
+/**
+ * Content + styling in a single request. The backend parses the document once
+ * and returns both, so the Extract page no longer triggers two concurrent
+ * extractions of the same file (which doubled the "Reading document…" wait).
+ */
+export function getExtract(
+  documentId: string,
+  version: number
+): Promise<{ content: DocumentContent; styling: DocumentStyling }> {
+  return request<{ content: DocumentContent; styling: DocumentStyling }>(
+    `/documents/${documentId}/versions/${version}/extract.json`
+  );
+}
+
 /* ── flows ─────────────────────────────────────────────────────────────── */
 
 export function startRegenerate(
@@ -197,6 +214,17 @@ export function startCompliance(
   body: ComplianceRequest
 ): Promise<RunStarted> {
   return postJson<RunStarted>(`/projects/${projectId}/flows/compliance`, body);
+}
+
+/** Filterable compliance findings for a run (drill-down / chat). */
+export function getFindings(
+  runId: string,
+  filters?: { dimension?: string; severity?: string; status?: string; section?: string }
+): Promise<{ findings: import("@/types/api").ComplianceFinding[]; count: number }> {
+  const q = new URLSearchParams(
+    Object.entries(filters ?? {}).filter(([, v]) => v) as [string, string][]
+  ).toString();
+  return request(`/flows/${runId}/findings${q ? `?${q}` : ""}`);
 }
 
 export function getRun(runId: string): Promise<RunDetail> {
@@ -237,10 +265,15 @@ export async function downloadArtifact(
   artifactId: string,
   filename?: string
 ): Promise<void> {
+  // Pass the desired filename so it survives the download: presigned (cross-
+  // origin) URLs ignore the <a download> attribute and would otherwise save
+  // the file under the storage object key (random text).
+  const params = new URLSearchParams({ presign: "true" });
+  if (filename) params.set("filename", filename);
   // Try presign — returns { url } as JSON when storage supports it.
   try {
     const res = await fetch(
-      `${API_BASE}/artifacts/${artifactId}/download?presign=true`
+      `${API_BASE}/artifacts/${artifactId}/download?${params.toString()}`
     );
     const ct = res.headers.get("content-type") ?? "";
     if (res.ok && ct.includes("application/json")) {
@@ -324,6 +357,8 @@ export function createChatSession(body: {
   project_id?: string;
   title?: string;
   subject_document_id?: string;
+  subject_run_id?: string;
+  guideline_id?: string;
 }): Promise<ChatSessionRead> {
   return postJson<ChatSessionRead>("/chat/sessions", {
     title: "Chat",
@@ -344,6 +379,8 @@ export function postChatMessage(
     message: string;
     subject_document_id?: string;
     subject_artifact_id?: string;
+    subject_run_id?: string;
+    guideline_id?: string;
   }
 ): Promise<ChatTurnResponse> {
   return postJson<ChatTurnResponse>(
@@ -352,8 +389,18 @@ export function postChatMessage(
   );
 }
 
-/* ── domains ───────────────────────────────────────────────────────────── */
+/* ── domains + guidelines ──────────────────────────────────────────────── */
 
 export function listDomains(): Promise<DomainRead[]> {
   return request<DomainRead[]>("/domains");
+}
+
+/** Pre-loaded compliance guidelines (published/ready) for a domain. */
+export function listGuidelines(domain?: string): Promise<Guideline[]> {
+  const q = domain ? `?domain=${encodeURIComponent(domain)}` : "";
+  return request<Guideline[]>(`/guidelines${q}`);
+}
+
+export function getGuideline(id: string): Promise<GuidelineDetail> {
+  return request<GuidelineDetail>(`/guidelines/${id}`);
 }

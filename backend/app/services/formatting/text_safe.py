@@ -51,6 +51,52 @@ def normalize_list_markers(text: Optional[str]) -> str:
     )
 
 
+# A line that already carries a real list marker ("- ", "1.", "a)", "•", …).
+_MARKER_LINE = re.compile(r"^\s*(?:[-*+•◦▪‣·●○]|\(?\s*(?:\d{1,3}|[a-zA-Z]|[ivxlcdmIVXLCDM]+)\s*[.)\]])\s+\S")
+
+
+def _is_marker_line(line: str) -> bool:
+    return bool(_MARKER_LINE.match(line))
+
+
+def restore_list_structure(original: Optional[str], new: Optional[str]) -> str:
+    """Re-apply list markers an LLM dropped while rewriting a list section.
+
+    Models often return a bulleted section as a stack of *bare* lines (no
+    marker at all), which then renders as separate paragraphs and the bullets
+    vanish. When the ``original`` text was clearly a list (≥2 marker lines) but
+    ``new`` lost the markers, we re-add ``- `` to each item line — preserving an
+    opening intro paragraph and any ``…:`` lead-in. Idempotent on text that
+    already has markers, and a no-op on genuine prose (so we never bullet-ify a
+    normal multi-paragraph section)."""
+    if not new:
+        return new or ""
+    orig_lines = [l for l in (original or "").split("\n") if l.strip()]
+    marker_lines = sum(1 for l in orig_lines if _is_marker_line(l))
+    if marker_lines < 2:
+        return new  # original wasn't a list — leave prose untouched
+    # If the original opened with a non-marker line, treat the new text's first
+    # content line as an intro paragraph rather than a bullet.
+    has_intro = bool(orig_lines) and not _is_marker_line(orig_lines[0])
+
+    out: list[str] = []
+    content_idx = 0
+    for line in new.split("\n"):
+        s = line.strip()
+        if not s:
+            out.append(line)
+            continue
+        indent = line[: len(line) - len(line.lstrip(" "))]
+        if _is_marker_line(s) or s.endswith(":"):
+            out.append(line)  # already a marker, or a lead-in line
+        elif content_idx == 0 and has_intro:
+            out.append(line)  # keep the opening intro paragraph
+        else:
+            out.append(f"{indent}- {s}")  # bare item → real bullet
+        content_idx += 1
+    return "\n".join(out)
+
+
 def xml_safe(text: Optional[str]) -> str:
     """Return ``text`` with XML-illegal control characters removed.
 

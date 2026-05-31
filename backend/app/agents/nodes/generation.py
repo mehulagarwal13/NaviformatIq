@@ -13,6 +13,53 @@ from app.llm.router import get_llm
 log = get_logger(__name__)
 
 
+def _build_version_context(
+    uris: list[str],
+    names: list[str],
+    *,
+    max_versions: int = 4,
+    headings_cap: int = 600,
+    excerpt_cap: int = 700,
+    total_cap: int = 2000,
+) -> str:
+    """Summarise prior uploaded versions into a compact digest for the generator.
+
+    Each context document is parsed into sections; we keep its heading outline
+    plus a short text excerpt. Bounded hard (count + length) so it enriches the
+    prompt without bloating every per-section rewrite call.
+    """
+    if not uris:
+        return ""
+    from app.agents.nodes.common import load_bytes
+    from app.services.orchestration.pipeline_steps import structure_draft
+
+    blocks: list[str] = []
+    for uri, name in list(zip(uris, names))[:max_versions]:
+        try:
+            data = load_bytes(uri)
+            draft = structure_draft(data, name)
+        except Exception as e:  # noqa: BLE001 — context is best-effort
+            log.warning("version-context parse failed for %s: %s", name, e)
+            continue
+        sections = draft.sections or []
+        headings = ", ".join(s.heading for s in sections if s.heading)[:headings_cap]
+        excerpt = " ".join((s.text or "") for s in sections).strip()[:excerpt_cap]
+        block = f"— {name}:"
+        if headings:
+            block += f"\n  Sections: {headings}"
+        if excerpt:
+            block += f"\n  Excerpt: {excerpt}"
+        blocks.append(block)
+    if not blocks:
+        return ""
+    body = "\n".join(blocks)[:total_cap]
+    return (
+        "PRIOR VERSIONS OF THIS DOCUMENT (read-only context on how it evolved — "
+        "use it to keep continuity and apply the kind of changes seen across "
+        "revisions; do not copy these in wholesale):\n" + body
+    )
+
+
 async def _apply_suggestions(
     rewritten: dict[str, str], suggestions: str, doc_context: str | None = None
 ) -> dict[str, str]:
@@ -85,21 +132,42 @@ async def content_generator_node(state: dict[str, Any]) -> dict[str, Any]:
         build_profile_and_updates,
         draft,
         version_bump=state.get("version_bump", "minor"),
+        target_version=state.get("target_version"),
         change_summary=(suggestions or "")[:200],
     )
     doc_context = plan["context_str"]
 
+    # Fold in any prior uploaded versions so the rewrite (and the suggestion
+    # pass) understand how the document changed across revisions.
+    version_context = await run_sync(
+        _build_version_context,
+        state.get("context_file_uris") or [],
+        state.get("context_file_names") or [],
+    )
+    if version_context:
+        doc_context = f"{doc_context}\n\n{version_context}"
+
     rewritten, sources = await run_sync(
         build_rewritten_bodies, fp, draft, mapping, domain, doc_context
     )
+    # Snapshot the freshly-built bodies (which carry the source list markers) so
+    # we can restore list structure if the suggestion pass strips the markers.
+    pre_edit = dict(rewritten)
 
     if suggestions:
         rewritten = await _apply_suggestions(rewritten, suggestions, doc_context)
 
-    # Normalise any odd bullet markers the model emitted (unicode glyphs, stray
-    # control chars) to "- " so the diff view and renderer treat them as lists.
-    from app.services.formatting.text_safe import normalize_list_markers
-    rewritten = {k: normalize_list_markers(v) for k, v in rewritten.items()}
+    # Normalise odd bullet markers (unicode glyphs / stray control chars) to
+    # "- ", then re-apply list structure the model may have dropped entirely —
+    # so a section that WAS a bullet list stays one through AI edits.
+    from app.services.formatting.text_safe import (
+        normalize_list_markers,
+        restore_list_structure,
+    )
+    rewritten = {
+        k: restore_list_structure(pre_edit.get(k, v), normalize_list_markers(v))
+        for k, v in rewritten.items()
+    }
 
     return {
         "rewritten": rewritten,

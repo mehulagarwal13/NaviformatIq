@@ -17,11 +17,15 @@ from app.agents.graphs.flow2_style import INTERRUPT_BEFORE as F2
 from app.agents.graphs.flow2_style import build_flow2_graph
 from app.agents.graphs.flow3_compliance import INTERRUPT_BEFORE as F3
 from app.agents.graphs.flow3_compliance import build_flow3_graph
+from app.agents.graphs.flow_compliance import INTERRUPT_BEFORE as FC
+from app.agents.graphs.flow_compliance import build_compliance_graph
 
 _BUILDERS = {
     "regenerate": (build_flow1_graph, F1),
     "style": (build_flow2_graph, F2),
-    "compliance": (build_flow3_graph, F3),
+    # New read-only audit engine. The legacy flow3 (build_flow3_graph) is kept
+    # importable for reference but is no longer the registered compliance flow.
+    "compliance": (build_compliance_graph, FC),
 }
 
 FLOWS = tuple(_BUILDERS.keys())

@@ -1,11 +1,19 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import {
-  XIcon,
   DocumentDuplicateIcon,
   PaintBrushIcon,
-  ShieldCheckIcon,
+  ClipboardListIcon,
   ArrowRightIcon,
 } from "@/components/icons/Icons";
+import {
+  Dialog,
+  DialogContent,
+  DialogHeader,
+  DialogTitle,
+  DialogFooter,
+} from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { WORKFLOW_DEFINITIONS, WORKFLOW_ORDER } from "@/config/wizardSteps";
 import type { WorkflowType } from "@/types/workflow";
 
@@ -18,7 +26,7 @@ interface NewWorkflowModalProps {
 const WORKFLOW_ICONS: Record<WorkflowType, typeof DocumentDuplicateIcon> = {
   "second-version": DocumentDuplicateIcon,
   "style-update": PaintBrushIcon,
-  "compliance-check": ShieldCheckIcon,
+  "compliance-check": ClipboardListIcon,
 };
 
 /**
@@ -26,34 +34,20 @@ const WORKFLOW_ICONS: Record<WorkflowType, typeof DocumentDuplicateIcon> = {
  *
  * Prompts the user for a workflow name and lets them pick the workflow
  * type before creating the backend project and navigating to upload.
+ * Built on the shadcn `Dialog` (Radix) — focus trap, scroll lock and
+ * Escape-to-close are handled by the primitive.
  */
 export function NewWorkflowModal({ open, onClose, onStart }: NewWorkflowModalProps) {
   const [name, setName] = useState("");
   const [selectedType, setSelectedType] = useState<WorkflowType>("second-version");
-  const inputRef = useRef<HTMLInputElement>(null);
 
-  // Reset + autofocus when opened.
+  // Reset fields whenever the dialog is (re)opened.
   useEffect(() => {
     if (open) {
       setName("");
       setSelectedType("second-version");
-      // Small delay to let the animation play before focusing.
-      const t = setTimeout(() => inputRef.current?.focus(), 120);
-      return () => clearTimeout(t);
     }
   }, [open]);
-
-  // Close on Escape.
-  useEffect(() => {
-    if (!open) return;
-    const handler = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [open, onClose]);
-
-  if (!open) return null;
 
   const canSubmit = name.trim().length > 0;
 
@@ -62,43 +56,31 @@ export function NewWorkflowModal({ open, onClose, onStart }: NewWorkflowModalPro
   };
 
   return (
-    <div
-      className="nf-modal-backdrop"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      role="dialog"
-      aria-modal="true"
-      aria-label="Start new project"
-    >
-      <div className="nf-modal-panel">
-        {/* Header */}
-        <div className="flex items-center justify-between border-b border-ink-100 px-6 py-4">
-          <h2 className="text-lg font-bold tracking-tight text-ink-800">
-            Start New Project
-          </h2>
-          <button
-            type="button"
-            onClick={onClose}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-ink-400 transition-colors hover:bg-ink-100 hover:text-ink-700"
-            aria-label="Close"
-          >
-            <XIcon className="h-5 w-5" />
-          </button>
-        </div>
+    <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
+      <DialogContent
+        className="max-w-lg"
+        onOpenAutoFocus={(e) => {
+          // Focus the name field rather than the close button.
+          e.preventDefault();
+          const el = e.currentTarget as HTMLElement;
+          el.querySelector<HTMLInputElement>("#workflow-name")?.focus();
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>Start New Project</DialogTitle>
+        </DialogHeader>
 
         {/* Body */}
-        <div className="px-6 py-5 space-y-5">
+        <div className="space-y-5 px-6 py-5">
           {/* Workflow name */}
           <div>
             <label
               htmlFor="workflow-name"
-              className="block text-sm font-semibold text-ink-700 mb-1.5"
+              className="mb-1.5 block text-sm font-semibold text-ink-700"
             >
               Project Name
             </label>
-            <input
-              ref={inputRef}
+            <Input
               id="workflow-name"
               type="text"
               value={name}
@@ -107,13 +89,12 @@ export function NewWorkflowModal({ open, onClose, onStart }: NewWorkflowModalPro
                 if (e.key === "Enter" && canSubmit) handleSubmit();
               }}
               placeholder="e.g. Email Demo, Q3 Compliance Review"
-              className="w-full rounded-lg border border-ink-200 px-3.5 py-2.5 text-sm text-ink-800 placeholder-ink-400 outline-none transition-colors focus:border-brand-400 focus:ring-2 focus:ring-brand-100"
             />
           </div>
 
           {/* Workflow type */}
           <div>
-            <label className="block text-sm font-semibold text-ink-700 mb-2">
+            <label className="mb-2 block text-sm font-semibold text-ink-700">
               Select Workflow Type
             </label>
             <div className="space-y-2">
@@ -126,10 +107,10 @@ export function NewWorkflowModal({ open, onClose, onStart }: NewWorkflowModalPro
                     key={type}
                     type="button"
                     onClick={() => setSelectedType(type)}
-                    className={`flex w-full items-center gap-3.5 rounded-xl border-2 px-4 py-3 text-left transition-all duration-200 ${
+                    className={`flex w-full items-center gap-3.5 rounded-xl border px-4 py-3 text-left transition-all duration-200 ${
                       isSelected
-                        ? "border-brand-500 bg-brand-50/60 shadow-sm"
-                        : "border-ink-100 bg-white hover:border-ink-200 hover:bg-ink-50/50"
+                        ? "border-brand-500 bg-brand-50/60 shadow-sm ring-1 ring-inset ring-brand-200"
+                        : "border-ink-200 bg-white hover:border-ink-300 hover:bg-ink-50/50"
                     }`}
                     aria-pressed={isSelected}
                   >
@@ -150,13 +131,15 @@ export function NewWorkflowModal({ open, onClose, onStart }: NewWorkflowModalPro
                         {def.category}
                       </p>
                     </div>
-                    {isSelected && (
-                      <span className="flex h-5 w-5 items-center justify-center rounded-full bg-brand-500 text-white">
-                        <svg className="h-3 w-3" viewBox="0 0 12 12" fill="none">
-                          <path d="M2.5 6l2.5 2.5 5-5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
-                        </svg>
-                      </span>
-                    )}
+                    {/* Selection indicator — a filled dot, not a tick. */}
+                    <span
+                      aria-hidden
+                      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-colors ${
+                        isSelected ? "bg-brand-500" : "ring-1 ring-inset ring-ink-300"
+                      }`}
+                    >
+                      {isSelected && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
+                    </span>
                   </button>
                 );
               })}
@@ -164,26 +147,16 @@ export function NewWorkflowModal({ open, onClose, onStart }: NewWorkflowModalPro
           </div>
         </div>
 
-        {/* Footer */}
-        <div className="flex items-center justify-end gap-3 border-t border-ink-100 px-6 py-4">
-          <button
-            type="button"
-            onClick={onClose}
-            className="nf-btn-ghost"
-          >
+        <DialogFooter>
+          <Button type="button" variant="ghost" onClick={onClose}>
             Cancel
-          </button>
-          <button
-            type="button"
-            disabled={!canSubmit}
-            onClick={handleSubmit}
-            className="nf-btn-primary"
-          >
+          </Button>
+          <Button type="button" disabled={!canSubmit} onClick={handleSubmit}>
             Create Project
             <ArrowRightIcon className="h-4 w-4" />
-          </button>
-        </div>
-      </div>
-    </div>
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

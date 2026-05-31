@@ -65,7 +65,24 @@ _FILENAMES = {
     "content_json": "{base}-content.json",
     "change_report": "{base}-changes.docx",
     "compliance_report": "{base}-compliance.docx",
+    # New audit engine — pre-built report artifacts (streamed as-is).
+    "compliance_report_pdf": "{base}-compliance.pdf",
+    "compliance_report_docx": "{base}-compliance.docx",
+    "compliance_report_json": "{base}-compliance.json",
+    "compliance_report_csv": "{base}-compliance.csv",
 }
+
+# Pre-built compliance report artifacts → (export id, category, label, description, format).
+_COMPLIANCE_ARTIFACTS = [
+    ("compliance_report_pdf", "compliance_report_pdf", CAT_REPORT, "Compliance report (PDF)",
+     "The full audit: scores, charts, and every finding with guideline citations.", "pdf"),
+    ("compliance_report_docx", "compliance_report_docx", CAT_REPORT, "Compliance report (Word)",
+     "The full audit as an editable Word document.", "docx"),
+    ("compliance_report_json", "compliance_report_json", CAT_DATA, "Compliance findings (JSON)",
+     "Machine-readable scores + every finding for downstream tooling.", "json"),
+    ("compliance_report_csv", "compliance_report_csv", CAT_DATA, "Compliance findings (CSV)",
+     "All findings as a spreadsheet (status, severity, evidence, fix).", "csv"),
+]
 
 _SAFE_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 
@@ -192,7 +209,28 @@ def list_exports(
             )
         )
 
-    if _has_compliance(state):
+    # New audit engine: surface the pre-built report artifacts (PDF/Word/JSON/CSV).
+    has_audit_report = False
+    for export_id, kind, category, label, description, fmt in _COMPLIANCE_ARTIFACTS:
+        art = _find_artifact(artifacts, kind)
+        if not art:
+            continue
+        has_audit_report = True
+        specs.append(
+            ExportSpec(
+                id=export_id,
+                category=category,
+                label=label,
+                description=description,
+                fmt=fmt,
+                filename=export_filename(export_id, base),
+                artifact_id=str(art["id"]),
+                size_bytes=art.get("size_bytes") or None,
+            )
+        )
+
+    # Legacy compliance docx (only when the new artifacts aren't present).
+    if not has_audit_report and _has_compliance(state):
         specs.append(
             ExportSpec(
                 id="compliance_report",
@@ -244,6 +282,20 @@ def build_export(
 
     if export_id == "compliance_report":
         return _compliance_report(state), DOCX_MIME, filename
+
+    # Pre-built audit-report artifacts: stream the stored bytes as-is.
+    _ARTIFACT_EXPORTS = {
+        "compliance_report_pdf": ("compliance_report_pdf", PDF_MIME),
+        "compliance_report_docx": ("compliance_report_docx", DOCX_MIME),
+        "compliance_report_json": ("compliance_report_json", JSON_MIME),
+        "compliance_report_csv": ("compliance_report_csv", "text/csv"),
+    }
+    if export_id in _ARTIFACT_EXPORTS:
+        kind, mime = _ARTIFACT_EXPORTS[export_id]
+        art = _find_artifact(artifacts, kind)
+        if not art or not art.get("uri"):
+            raise ExportError("This report artifact is not available.")
+        return load_bytes(art["uri"]), mime, filename
 
     raise ExportError(f"unknown export {export_id!r}")
 

@@ -4,6 +4,7 @@ import { RouterProvider } from "react-router-dom";
 import { router } from "./router";
 import { WorkflowProvider } from "./context/WorkflowContext";
 import { DocumentProvider } from "./context/DocumentContext";
+import { TooltipProvider } from "./components/ui/tooltip";
 import "./index.css";
 
 /**
@@ -23,7 +24,9 @@ ReactDOM.createRoot(rootEl).render(
   <React.StrictMode>
     <WorkflowProvider>
       <DocumentProvider>
-        <RouterProvider router={router} />
+        <TooltipProvider delayDuration={200}>
+          <RouterProvider router={router} />
+        </TooltipProvider>
       </DocumentProvider>
     </WorkflowProvider>
   </React.StrictMode>

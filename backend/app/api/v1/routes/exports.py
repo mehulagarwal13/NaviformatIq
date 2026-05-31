@@ -25,6 +25,7 @@ from app.models.run import Run
 from app.schemas.api import ExportItem, ExportManifest
 from app.services.export import ExportError, build_export, list_exports
 from app.storage import get_storage
+from app.storage.base import content_disposition
 
 router = APIRouter(prefix="/api/v1", tags=["Exports"])
 
@@ -137,7 +138,7 @@ async def download_run_export(
     return StreamingResponse(
         io.BytesIO(data),
         media_type=mime,
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": content_disposition(filename)},
     )
 
 

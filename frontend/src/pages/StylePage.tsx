@@ -6,7 +6,6 @@ import { NeedsSourcePanel, ErrorPanel } from "@/components/wizard/States";
 import {
   PaintBrushIcon,
   FileTextIcon,
-  CheckCircleIcon,
   RefreshIcon,
   SparklesIcon,
   DocumentDuplicateIcon,
@@ -15,6 +14,7 @@ import {
   ParagraphIcon,
   InfoIcon,
 } from "@/components/icons/Icons";
+import { Card } from "@/components/ui/card";
 import { useDocument } from "@/context/DocumentContext";
 import { startStyle, getStyling, interpretStyleSource, ApiError } from "@/lib/api";
 import { useRun } from "@/lib/useRun";
@@ -157,7 +157,7 @@ export function StylePage() {
 
   const primaryAction =
     status === "done"
-      ? { label: "Continue to Export", onClick: () => navigate(pathForStep("export")) }
+      ? { label: "Export", onClick: () => navigate(pathForStep("export")) }
       : { label: "Continue", onClick: () => {}, disabled: true };
 
   const isGuideline = interp?.effective_kind === "guideline";
@@ -177,9 +177,9 @@ export function StylePage() {
         />
       ) : status === "done" && run ? (
         <div className="mx-auto max-w-xl">
-          <div className="nf-card flex flex-col items-center gap-3 p-8 text-center">
+          <Card className="flex flex-col items-center gap-3 p-8 text-center">
             <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-emerald-50 text-emerald-600 ring-1 ring-inset ring-emerald-100">
-              <CheckCircleIcon className="h-6 w-6" />
+              <PaintBrushIcon className="h-6 w-6" />
             </span>
             <h2 className="text-lg font-bold text-ink-800">Style applied</h2>
             <p className="max-w-md text-sm text-ink-500">
@@ -204,7 +204,7 @@ export function StylePage() {
                 </ul>
               </details>
             )}
-          </div>
+          </Card>
         </div>
       ) : runId ? (
         <div className="mx-auto max-w-2xl">

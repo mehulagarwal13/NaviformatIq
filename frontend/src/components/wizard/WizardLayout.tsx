@@ -2,10 +2,9 @@ import { useMemo, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { TopNavBar } from "@/components/layout/TopNavBar";
 import { StepRail } from "./StepRail";
-import {
-  ArrowRightIcon,
-  CheckCircleIcon,
-} from "@/components/icons/Icons";
+import { ArrowRightIcon } from "@/components/icons/Icons";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { WORKFLOW_DEFINITIONS } from "@/config/wizardSteps";
 import { useWorkflow } from "@/context/WorkflowContext";
 import { useDocument } from "@/context/DocumentContext";
@@ -143,40 +142,25 @@ export function WizardLayout({
       {/* Fixed footer */}
       {!hideFooter && (
         <footer className="nf-fixed-footer">
-          <div>
-            {prevStep ? (
-              <Link
-                to={pathForStep(prevStep.key)}
-                className="nf-btn-ghost inline-flex"
-                aria-label={`Back to ${prevStep.label}`}
-              >
-                <ArrowRightIcon className="h-4 w-4 rotate-180" />
-                Back
-              </Link>
-            ) : (
-              <Link to="/" className="nf-btn-ghost inline-flex">
-                <ArrowRightIcon className="h-4 w-4 rotate-180" />
-                Back
-              </Link>
-            )}
-          </div>
+          <Button asChild variant="ghost">
+            <Link
+              to={prevStep ? pathForStep(prevStep.key) : "/"}
+              aria-label={prevStep ? `Back to ${prevStep.label}` : "Back to dashboard"}
+            >
+              <ArrowRightIcon className="h-4 w-4 rotate-180" />
+              Back
+            </Link>
+          </Button>
           <div className="flex items-center justify-end gap-2">
             {nextStep || primaryAction ? (
-              <button
-                type="button"
-                onClick={goNext}
-                disabled={primaryAction?.disabled}
-                className="nf-btn-primary"
-              >
-                {primaryAction?.label ??
-                  `Next`}
+              <Button onClick={goNext} disabled={primaryAction?.disabled}>
+                {primaryAction?.label ?? "Next"}
                 <ArrowRightIcon className="h-4 w-4" />
-              </button>
+              </Button>
             ) : (
-              <span className="inline-flex items-center gap-2 rounded-lg bg-emerald-50 px-3 py-2 text-sm font-semibold text-emerald-700 ring-1 ring-inset ring-emerald-200">
-                <CheckCircleIcon className="h-4 w-4" />
+              <Badge variant="success" className="px-3 py-1.5 text-[13px]">
                 Workflow complete
-              </span>
+              </Badge>
             )}
           </div>
         </footer>

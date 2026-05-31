@@ -156,7 +156,37 @@ export function isContentBlock(b: Block): boolean {
   return b.kind !== "empty" && blockText(b).trim() !== "";
 }
 
-/** True when the proposed text differs from the original (ignoring whitespace). */
+/**
+ * True when the proposed text *visibly* differs from the original — i.e. the
+ * block-aligned renderer would actually surface a change.
+ *
+ * This uses the SAME block alignment as the diff highlighter (`parseBlocks` +
+ * `alignBlocks`), so the "AI revised" badge and the green highlights always
+ * agree. A section the model merely re-emitted with cosmetic differences
+ * (whitespace, blank lines, bullet-marker style) reports `false`; an added,
+ * removed, or reworded content block reports `true`.
+ *
+ * The previous implementation compared the whole normalized strings, which
+ * flagged every section the regenerate flow re-emitted — even untouched ones —
+ * as "AI revised" while nothing was highlighted.
+ */
 export function sectionChanged(original: string, proposed: string): boolean {
-  return norm(original ?? "") !== norm(proposed ?? "");
+  const a = parseBlocks(original ?? "");
+  const b = parseBlocks(proposed ?? "");
+  const { aToB, bToA } = alignBlocks(a, b);
+
+  // A content block was added (present in proposed, no counterpart in original).
+  for (let j = 0; j < b.length; j++) {
+    if (bToA[j] == null && isContentBlock(b[j])) return true;
+  }
+  // A content block was removed (present in original, no counterpart in proposed).
+  for (let i = 0; i < a.length; i++) {
+    if (aToB[i] == null && isContentBlock(a[i])) return true;
+  }
+  // A matched block was reworded (same slot, different text).
+  for (let i = 0; i < a.length; i++) {
+    const j = aToB[i];
+    if (j != null && norm(blockText(a[i])) !== norm(blockText(b[j]))) return true;
+  }
+  return false;
 }

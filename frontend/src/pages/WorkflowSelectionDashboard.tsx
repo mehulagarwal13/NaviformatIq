@@ -8,8 +8,9 @@ import {
   ArrowRightIcon,
   DocumentDuplicateIcon,
   PaintBrushIcon,
-  ShieldCheckIcon,
+  ClipboardListIcon,
 } from "@/components/icons/Icons";
+import { Card } from "@/components/ui/card";
 import { WORKFLOW_DEFINITIONS } from "@/config/wizardSteps";
 import { useWorkflow } from "@/context/WorkflowContext";
 import { useDocument } from "@/context/DocumentContext";
@@ -114,7 +115,7 @@ const CAPABILITIES = [
     desc: "Apply a template or formatting guideline.",
   },
   {
-    icon: ShieldCheckIcon,
+    icon: ClipboardListIcon,
     title: "Compliance Check",
     desc: "Flag gaps and deviations before submission.",
   },
@@ -290,13 +291,22 @@ export function WorkflowSelectionDashboard() {
     }
   };
 
-  const handleDeleteRecent = async (docId: string) => {
-    try {
-      await deleteProject(docId);
-      setRecent((prev) => prev.filter((doc) => doc.id !== docId));
-    } catch (err) {
+  const handleDeleteRecent = (docId: string) => {
+    // Optimistic: drop the card from the UI immediately, then delete on the
+    // server. If the request fails, restore the card at its original spot.
+    const index = recent.findIndex((doc) => doc.id === docId);
+    if (index === -1) return;
+    const removed = recent[index];
+    setRecent((cur) => cur.filter((doc) => doc.id !== docId));
+    deleteProject(docId).catch((err) => {
       console.error("Failed to delete project", err);
-    }
+      setRecent((cur) => {
+        if (cur.some((doc) => doc.id === docId)) return cur; // already present
+        const next = [...cur];
+        next.splice(Math.min(index, next.length), 0, removed);
+        return next;
+      });
+    });
   };
 
   return (
@@ -324,7 +334,7 @@ export function WorkflowSelectionDashboard() {
           aria-label="What you can do"
         >
           {CAPABILITIES.map(({ icon: Icon, title, desc }) => (
-            <div key={title} className="nf-card flex items-start gap-3 p-4">
+            <Card key={title} className="flex items-start gap-3 p-4">
               <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-brand-50 text-brand-500 ring-1 ring-inset ring-brand-100">
                 <Icon className="h-5 w-5" />
               </span>
@@ -332,7 +342,7 @@ export function WorkflowSelectionDashboard() {
                 <p className="text-sm font-bold text-ink-800">{title}</p>
                 <p className="mt-0.5 text-[12.5px] leading-snug text-ink-500">{desc}</p>
               </div>
-            </div>
+            </Card>
           ))}
         </section>
 

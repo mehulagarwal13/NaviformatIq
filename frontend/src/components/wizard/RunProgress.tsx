@@ -16,6 +16,15 @@ const NODE_LABELS: Record<string, string> = {
   style_apply: "Applying styles",
   docx_writer: "Rendering document",
   review_gate: "Awaiting review",
+  // Compliance audit nodes
+  extract_user_doc: "Reading your document",
+  load_guideline: "Loading the guideline",
+  align_sections: "Aligning sections",
+  check_requirements: "Auditing requirements",
+  deterministic_checks: "Checking structure & limits",
+  verify_findings: "Verifying critical findings",
+  aggregate_scores: "Scoring compliance",
+  report_build: "Building the report",
   system: "Run",
 };
 

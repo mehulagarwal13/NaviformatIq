@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import {
+  ClipboardListIcon,
   CodeBracketsIcon,
   DownloadIcon,
   FileTextIcon,
   InfoIcon,
   PaintBrushIcon,
   RefreshIcon,
-  ShieldCheckIcon,
+  TableIcon,
 } from "@/components/icons/Icons";
 import { downloadExport, getExports, ApiError } from "@/lib/api";
 import { formatBytes } from "@/lib/format";
@@ -41,7 +42,7 @@ const SECTIONS: {
     key: "report",
     title: "Reports",
     blurb: "Summaries of what happened in this run.",
-    icon: <ShieldCheckIcon className="h-4 w-4" />,
+    icon: <ClipboardListIcon className="h-4 w-4" />,
   },
 ];
 
@@ -53,15 +54,18 @@ function formatBadge(format: string): { label: string; cls: string } {
       return { label: "PDF", cls: "bg-rose-50 text-rose-700 ring-rose-100" };
     case "json":
       return { label: "JSON", cls: "bg-violet-50 text-violet-700 ring-violet-100" };
+    case "csv":
+      return { label: "CSV", cls: "bg-emerald-50 text-emerald-700 ring-emerald-100" };
     default:
       return { label: format.toUpperCase(), cls: "bg-ink-100 text-ink-600 ring-ink-200" };
   }
 }
 
 function itemIcon(item: ExportItem): React.ReactNode {
+  if (item.format === "csv") return <TableIcon className="h-5 w-5" />;
   if (item.format === "json") return <CodeBracketsIcon className="h-5 w-5" />;
   if (item.category === "formatting") return <PaintBrushIcon className="h-5 w-5" />;
-  if (item.category === "report") return <ShieldCheckIcon className="h-5 w-5" />;
+  if (item.category === "report") return <ClipboardListIcon className="h-5 w-5" />;
   return <FileTextIcon className="h-5 w-5" />;
 }
 

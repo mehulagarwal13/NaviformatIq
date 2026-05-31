@@ -171,6 +171,8 @@ export interface RunDetail {
   doc_profile?: DocProfile | null;
   /** Flow 1: auto field-updates applied (version/date replacements + revision row). */
   field_updates?: FieldUpdates | null;
+  /** Compliance audit (v2): rich multi-dimensional result. Null on other flows. */
+  compliance?: ComplianceResult | null;
 }
 
 /** Flow 1 document profile + detected/updated fields. */
@@ -256,8 +258,12 @@ export interface RegenerateRequest {
   user_suggestions?: string | null;
   domain_id?: string | null;
   output_format?: string;
-  /** How to auto-bump the version on this generation. */
+  /** How to auto-bump the version — fallback when target_version is omitted. */
   version_bump?: VersionBump;
+  /** Other uploaded versions of the doc, used as context (not rewritten). */
+  context_document_ids?: string[];
+  /** Explicit new version number (max uploaded + 1); overrides version_bump. */
+  target_version?: string | null;
 }
 
 /** How the uploaded style template should be interpreted. */
@@ -364,8 +370,91 @@ export interface ComplianceRequest {
   template_document_id?: string;
   template_artifact_id?: string;
   domain_id?: string;
+  /** The pre-loaded guideline (e.g. ICH-E3) to audit against. */
+  guideline_id?: string;
+  /** Optional subset of dimensions to check; omit for all five. */
+  dimensions?: ComplianceDimension[];
   mode?: "apply" | "check";
   output_format?: string;
+}
+
+/* ── compliance audit (guidelines) ─────────────────────────────────────── */
+
+export type ComplianceDimension =
+  | "content"
+  | "structure"
+  | "formatting"
+  | "style"
+  | "tone";
+
+export type FindingStatus =
+  | "compliant"
+  | "partial"
+  | "non_compliant"
+  | "not_applicable";
+
+export type FindingSeverity = "critical" | "major" | "minor" | "info";
+
+/** Row from GET /guidelines (the Upload-page selector + catalog). */
+export interface Guideline {
+  id: string;
+  code: string; // "ICH-E3"
+  title: string;
+  domain: string;
+  version?: string | null;
+  description?: string | null;
+  status: string; // "ready" for published
+  requirement_count?: number;
+  dimension_coverage?: ComplianceDimension[];
+}
+
+export interface GuidelineSection {
+  section_no?: string | null;
+  title: string;
+  level: number;
+}
+
+export interface GuidelineDetail extends Guideline {
+  sections: GuidelineSection[];
+  page_count?: number | null;
+}
+
+/** One audited requirement (a rich compliance finding). */
+export interface ComplianceFinding {
+  id: string;
+  section?: string | null; // section_no
+  section_title?: string | null;
+  requirement_title: string;
+  dimension: ComplianceDimension;
+  status: FindingStatus;
+  severity: FindingSeverity;
+  confidence?: number | null;
+  evidence?: string | null; // quote from the user's document
+  doc_location?: string | null;
+  rationale?: string | null;
+  citation?: { guideline_section?: string; quote?: string } | null;
+  suggested_fix?: string | null;
+}
+
+export interface ComplianceSectionScore {
+  section: string;
+  title?: string;
+  score: number | null; // 0..1
+  status: FindingStatus | string;
+  findings_count: number;
+  total?: number;
+}
+
+/** The rich, multi-dimensional audit result on RunDetail.compliance. */
+export interface ComplianceResult {
+  overall_score: number; // 0..1
+  status_label?: string | null; // strong | moderate | weak | failing
+  per_dimension: Partial<Record<ComplianceDimension, number>>;
+  per_section: ComplianceSectionScore[];
+  severity_counts: Partial<Record<FindingSeverity, number>>;
+  findings: ComplianceFinding[];
+  summary?: string | null;
+  guideline?: { id?: string; code?: string; title?: string; version?: string | null } | null;
 }
 
 /* ── chat ──────────────────────────────────────────────────────────────── */
@@ -375,6 +464,8 @@ export interface ChatSessionRead {
   project_id?: string | null;
   title: string;
   subject_document_id?: string | null;
+  subject_run_id?: string | null;
+  guideline_id?: string | null;
 }
 
 export interface ChatMessageRead {

@@ -9,6 +9,34 @@
 */
 
 @layer base {
+  /*
+    shadcn/ui design tokens — mapped to the Navi FormatiQ brand palette so the
+    shadcn primitives in `components/ui/*` render in-brand (Deep Navy primary,
+    ink-scale neutrals). Light theme only; values are HSL channels.
+  */
+  :root {
+    --background: 0 0% 100%;
+    --foreground: 222 41% 9%;        /* ink-900 #0D131F */
+    --card: 0 0% 100%;
+    --card-foreground: 222 41% 9%;
+    --popover: 0 0% 100%;
+    --popover-foreground: 222 41% 9%;
+    --primary: 224 90% 20%;          /* brand-500 #051D60 */
+    --primary-foreground: 0 0% 100%;
+    --secondary: 204 22% 95%;        /* ink-100 #EEF2F4 */
+    --secondary-foreground: 222 30% 16%;
+    --muted: 204 22% 95%;
+    --muted-foreground: 208 13% 41%; /* ink-500 #5A6976 */
+    --accent: 204 22% 95%;
+    --accent-foreground: 222 30% 16%;
+    --destructive: 0 72% 51%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 204 19% 88%;           /* ink-200 #DCE3E7 */
+    --input: 204 19% 88%;
+    --ring: 224 90% 20%;             /* brand-500 */
+    --radius: 0.75rem;
+  }
+
   html {
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -65,19 +93,6 @@
            flex items-center justify-between
            bg-white border-t border-ink-200
            px-6 py-3 shadow-footer;
-  }
-
-  /* ── Modal overlay ───────────────────────────────────────────────── */
-
-  .nf-modal-backdrop {
-    @apply fixed inset-0 z-50 flex items-center justify-center
-           bg-black/40 backdrop-blur-sm animate-fade-in;
-  }
-
-  .nf-modal-panel {
-    @apply relative w-full max-w-lg mx-4
-           rounded-2xl bg-white shadow-modal
-           animate-scale-in;
   }
 
   /* ── Campaign / analysis card ────────────────────────────────────── */

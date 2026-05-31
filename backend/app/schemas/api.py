@@ -103,7 +103,14 @@ class RegenerateRequest(BaseModel):
     domain_id: Optional[str] = None
     output_format: str = "docx"
     # How to auto-bump the version on this new generation: minor | major | none.
+    # Used only as a fallback when ``target_version`` is not supplied.
     version_bump: str = "minor"
+    # Other uploaded versions of the SAME document, used purely as context so
+    # the generator understands what changed across revisions. Not rewritten.
+    context_document_ids: list[uuid.UUID] = Field(default_factory=list)
+    # Explicit version number for the generated document (e.g. "10" when the
+    # user uploaded versions 9 and 2). When set, it overrides version_bump.
+    target_version: Optional[str] = None
 
 
 class StyleRequest(BaseModel):
@@ -144,7 +151,11 @@ class ComplianceRequest(BaseModel):
     template_artifact_id: Optional[uuid.UUID] = None
     template_document_id: Optional[uuid.UUID] = None
     domain_id: str = "pharma"
-    mode: str = "apply"          # apply | check
+    # New audit engine: the guideline (e.g. ICH-E3) to audit the document against.
+    guideline_id: Optional[uuid.UUID] = None
+    # Optional subset of dimensions to check; None/empty = all five.
+    dimensions: Optional[list[str]] = None
+    mode: str = "check"          # apply | check
     output_format: str = "docx"
 
 
@@ -176,6 +187,8 @@ class RunDetail(BaseModel):
     # (version bump, date, revision row) applied to the new version.
     doc_profile: Optional[dict] = None
     field_updates: Optional[dict] = None
+    # Compliance audit (v2): the rich, multi-dimensional result. Null on other flows.
+    compliance: Optional["ComplianceResult"] = None
 
 
 class ExportItem(BaseModel):
@@ -216,6 +229,8 @@ class ChatSessionCreate(BaseModel):
     project_id: Optional[uuid.UUID] = None
     title: str = "Chat"
     subject_document_id: Optional[uuid.UUID] = None
+    subject_run_id: Optional[uuid.UUID] = None   # bind chat to a compliance run
+    guideline_id: Optional[uuid.UUID] = None     # ground chat in a guideline
 
 
 class ChatSessionRead(BaseModel):
@@ -224,12 +239,16 @@ class ChatSessionRead(BaseModel):
     project_id: Optional[uuid.UUID] = None
     title: str
     subject_document_id: Optional[uuid.UUID] = None
+    subject_run_id: Optional[uuid.UUID] = None
+    guideline_id: Optional[uuid.UUID] = None
 
 
 class ChatMessageCreate(BaseModel):
     message: str
     subject_document_id: Optional[uuid.UUID] = None
     subject_artifact_id: Optional[uuid.UUID] = None
+    subject_run_id: Optional[uuid.UUID] = None
+    guideline_id: Optional[uuid.UUID] = None
 
 
 class ChatMessageRead(BaseModel):
@@ -259,3 +278,60 @@ class IndexResult(BaseModel):
     slug: str
     indexed_chunks: int
     embeddings_available: bool
+
+
+# ── compliance / guidelines ─────────────────────────────────────────────────
+class GuidelineSection(BaseModel):
+    section_no: Optional[str] = None
+    title: str
+    level: int = 1
+
+
+class GuidelineRead(BaseModel):
+    model_config = _ORM
+    id: uuid.UUID
+    code: str
+    title: str
+    domain: str
+    version: Optional[str] = None
+    description: Optional[str] = None
+    status: str
+    requirement_count: int = 0
+    dimension_coverage: list[str] = Field(default_factory=list)
+
+
+class GuidelineDetail(GuidelineRead):
+    sections: list[GuidelineSection] = Field(default_factory=list)
+    page_count: Optional[int] = None
+
+
+class GuidelineUpdate(BaseModel):
+    status: Optional[str] = None    # ingesting | extracted | ready
+    title: Optional[str] = None
+    version: Optional[str] = None
+    description: Optional[str] = None
+
+
+class GuidelineIngestResult(BaseModel):
+    id: uuid.UUID
+    code: str
+    status: str
+    sections: int
+    requirements: int
+    indexed_chunks: int
+
+
+class ComplianceResult(BaseModel):
+    """The rich, multi-dimensional audit result surfaced on RunDetail.compliance."""
+    overall_score: float = 0.0                      # 0..1
+    status_label: Optional[str] = None              # strong | moderate | weak | failing
+    per_dimension: dict = Field(default_factory=dict)        # {dimension: 0..1}
+    per_section: list[dict] = Field(default_factory=list)    # [{section,score,status,findings_count}]
+    severity_counts: dict = Field(default_factory=dict)      # {critical,major,minor,info}
+    findings: list[dict] = Field(default_factory=list)       # UI-shaped finding dicts
+    summary: Optional[str] = None
+    guideline: Optional[dict] = None                # {id, code, title, version}
+
+
+# Resolve the forward reference used by RunDetail.compliance.
+RunDetail.model_rebuild()

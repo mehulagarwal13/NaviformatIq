@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import difflib
 import io
+import re
 from typing import Any, Callable
 
 from app.agents.nodes.common import DOCX_MIME, ext_of, filename_from_uri
@@ -162,6 +163,43 @@ def retrieve_domain_context(domain_id: str, query: str) -> dict[str, Any]:
     return {"hits": [{"text": h.text[:400], "score": round(h.score, 3), "doc": h.doc_id} for h in hits]}
 
 
+def search_guideline(guideline_code: str, query: str) -> dict[str, Any]:
+    """Retrieve the most relevant passages of the selected guideline, with citations."""
+    from app.services.compliance.embed_index import search_guideline as _sg
+
+    hits = _sg(guideline_code, query, k=4)
+    return {
+        "passages": [
+            {
+                "section": h.metadata.get("section_no"),
+                "title": h.metadata.get("title"),
+                "text": h.text[:600],
+                "score": round(h.score, 3),
+            }
+            for h in hits
+        ]
+    }
+
+
+def get_document_section(uri: str, query: str) -> dict[str, Any]:
+    """Return the document section most relevant to a query (to quote the user's own doc)."""
+    from app.services.orchestration.pipeline_steps import structure_draft
+
+    ds = structure_draft(_load(uri), filename_from_uri(uri, "doc"))
+    qtok = {w for w in re.findall(r"[a-z0-9]+", (query or "").lower()) if len(w) >= 3}
+    best, best_score = None, -1
+    for s in ds.sections:
+        toks = set(re.findall(r"[a-z0-9]+", ((s.heading or "") + " " + (s.text or "")).lower()))
+        sc = len(qtok & toks)
+        if sc > best_score:
+            best, best_score = s, sc
+    if not best:
+        return {"section": None}
+    return {
+        "section": {"heading": best.heading, "level": best.level, "text": (best.text or "")[:1500]}
+    }
+
+
 TOOLS: dict[str, Callable[..., dict]] = {
     "profile_document": profile_document,
     "describe_formatting": describe_formatting,
@@ -172,6 +210,8 @@ TOOLS: dict[str, Callable[..., dict]] = {
     "apply_styling_to_content": apply_styling_to_content,
     "transfer_style_between_docs": transfer_style_between_docs,
     "retrieve_domain_context": retrieve_domain_context,
+    "search_guideline": search_guideline,
+    "get_document_section": get_document_section,
 }
 
 TOOL_SPECS = [
@@ -184,6 +224,8 @@ TOOL_SPECS = [
     {"name": "apply_styling_to_content", "args": ["content_uri", "style_source_uri"], "desc": "Apply the styling of style_source to the content document; returns a .docx artifact."},
     {"name": "transfer_style_between_docs", "args": ["content_uri", "style_uri"], "desc": "Transfer the visual identity of style_uri onto content_uri; returns a .docx artifact."},
     {"name": "retrieve_domain_context", "args": ["domain_id", "query"], "desc": "Retrieve reference passages from a domain corpus (e.g. pharma)."},
+    {"name": "search_guideline", "args": ["guideline_code", "query"], "desc": "Retrieve exact passages of the selected compliance guideline (e.g. ICH-E3) with section citations. Use to quote what the guideline requires."},
+    {"name": "get_document_section", "args": ["uri", "query"], "desc": "Return the user's document section most relevant to a query, to quote their actual text."},
 ]
 
 TOOL_ARGS = {s["name"]: s["args"] for s in TOOL_SPECS}

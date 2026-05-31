@@ -11,7 +11,7 @@ from typing import Optional
 
 from app.core.config import get_settings
 from app.core.logging import get_logger
-from app.storage.base import StorageBackend, StoredObject
+from app.storage.base import StorageBackend, StoredObject, content_disposition
 
 log = get_logger(__name__)
 
@@ -59,10 +59,17 @@ class R2Storage(StorageBackend):
         bucket, key = self._parse(uri)
         return self.client().get_object(Bucket=bucket, Key=key)["Body"].read()
 
-    def presign_get(self, uri: str, *, expires: int = 900) -> Optional[str]:
+    def presign_get(
+        self, uri: str, *, expires: int = 900, download_name: Optional[str] = None
+    ) -> Optional[str]:
         bucket, key = self._parse(uri)
+        params: dict = {"Bucket": bucket, "Key": key}
+        if download_name:
+            # Force the saved filename even though the URL is cross-origin (the
+            # browser would otherwise name the file after the object key).
+            params["ResponseContentDisposition"] = content_disposition(download_name)
         return self.client().generate_presigned_url(
-            "get_object", Params={"Bucket": bucket, "Key": key}, ExpiresIn=expires
+            "get_object", Params=params, ExpiresIn=expires
         )
 
     def presign_put(

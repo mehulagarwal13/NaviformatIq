@@ -79,16 +79,28 @@ async def docx_writer_node(state: dict[str, Any]) -> dict[str, Any]:
     from app.services.formatting.template_emitter import render_template
 
     fp = TemplateFingerprint(**state["fingerprint"])
+    warnings = list(state.get("warnings") or [])
+
+    # Reload the ORIGINAL template bytes only when the source is a real .docx —
+    # the heading-walk renderer mutates that file in place to preserve styles.
+    # For PDF (or any non-OOXML) sources there is no .docx to reuse, so we leave
+    # template_b64 unset and let render_template synthesize the document from the
+    # fingerprint instead of opening non-zip bytes as a .docx (→ BadZipFile).
     tpl_uri = state.get("template_file_uri")
-    if tpl_uri:
+    if tpl_uri and fp.source_format == "docx":
         tpl_bytes = await run_sync(load_bytes, tpl_uri)
-        fp.template_b64 = base64.b64encode(tpl_bytes).decode("ascii")
+        if tpl_bytes[:4] == b"PK\x03\x04":  # OOXML packages are ZIP archives
+            fp.template_b64 = base64.b64encode(tpl_bytes).decode("ascii")
+        else:
+            warnings.append(
+                "Template source is not a valid Word file — building the "
+                "document from its detected structure instead."
+            )
 
     rewritten, edits = _plan_from_feedback(
         dict(state.get("rewritten") or {}), state.get("hitl_feedback")
     )
     field_updates = state.get("field_updates")
-    warnings = list(state.get("warnings") or [])
 
     docx_bytes = await run_sync(render_template, fp, rewritten, {}, edits, field_updates)
 

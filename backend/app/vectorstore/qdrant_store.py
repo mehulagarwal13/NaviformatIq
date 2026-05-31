@@ -43,6 +43,17 @@ class QdrantVectorStore:
             log.info("Created Qdrant collection %s (dim=%d)", collection, dim)
         self._ensured.add(collection)
 
+    def drop_collection(self, collection: str) -> None:
+        """Delete a collection (used when a guideline is reindexed/removed)."""
+        try:
+            if collection in self._collections():
+                self.client.delete_collection(collection_name=collection)
+                log.info("Dropped Qdrant collection %s", collection)
+        except Exception as e:  # noqa: BLE001
+            log.warning("drop_collection %s failed: %s", collection, e)
+        finally:
+            self._ensured.discard(collection)
+
     def upsert_sync(self, *, collection: str, records: list[VectorRecord]) -> None:
         from qdrant_client.models import PointStruct
 

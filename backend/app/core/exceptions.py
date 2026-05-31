@@ -20,5 +20,9 @@ class BadRequestError(AppError):
     status_code = 400
 
 
+class PayloadTooLargeError(AppError):
+    status_code = 413
+
+
 class ServiceError(AppError):
     status_code = 502

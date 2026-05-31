@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import uuid
+from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, Query, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -13,12 +14,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agents.nodes.common import ext_of, filename_from_uri
 from app.core.concurrency import run_sync
 from app.core.exceptions import BadRequestError, NotFoundError
+from app.core.uploads import read_validated_upload
 from app.deps import get_db
 from app.models.artifact import Artifact
 from app.models.document import Document, DocumentVersion
 from app.models.project import Project
 from app.schemas.api import UploadRead
 from app.storage import get_storage
+from app.storage.base import content_disposition
 
 router = APIRouter(prefix="/api/v1", tags=["Documents"])
 
@@ -32,7 +35,8 @@ async def upload(
 ):
     if not await db.get(Project, project_id):
         raise NotFoundError("project not found")
-    data = await file.read()
+    # Reject wrong-type / empty / oversized uploads before buffering + storing.
+    data = await read_validated_upload(file)
     storage = get_storage()
     key = storage.make_key(project_id=str(project_id), kind=kind, filename=file.filename or "upload")
     obj = await run_sync(storage.put, data, key=key, content_type=file.content_type)
@@ -63,21 +67,29 @@ async def upload(
 
 @router.get("/artifacts/{artifact_id}/download")
 async def download(
-    artifact_id: uuid.UUID, presign: bool = Query(False), db: AsyncSession = Depends(get_db)
+    artifact_id: uuid.UUID,
+    presign: bool = Query(False),
+    filename: Optional[str] = Query(
+        None, description="Preferred download filename (falls back to the stored name)."
+    ),
+    db: AsyncSession = Depends(get_db),
 ):
     art = await db.get(Artifact, artifact_id)
     if not art:
         raise NotFoundError("artifact not found")
+    # The caller (export hub) knows a friendly name like `MyDoc-compliance.pdf`;
+    # prefer it over the generic stored name (`compliance-report.pdf`).
+    download_name = filename or art.filename or "download"
     storage = get_storage()
     if presign:
-        url = storage.presign_get(art.uri)
+        url = storage.presign_get(art.uri, download_name=download_name)
         if url:
             return JSONResponse({"url": url})
     data = await run_sync(storage.get, art.uri)
     return StreamingResponse(
         io.BytesIO(data),
         media_type=art.mime or "application/octet-stream",
-        headers={"Content-Disposition": f'attachment; filename="{art.filename}"'},
+        headers={"Content-Disposition": content_disposition(download_name)},
     )
 
 
@@ -115,25 +127,57 @@ def _extract(uri: str):
     if ext == "pdf":
         from app.services.extraction.pdf_ext import extract_pdf_document
 
-        return extract_pdf_document(file_stream=io.BytesIO(data), filename=name)
+        content, styling = extract_pdf_document(file_stream=io.BytesIO(data), filename=name)
+
+        # LLM refinement matters even more for PDF — it is a layout format with
+        # no semantic markup, so the heuristic extractor mis-classifies more
+        # than the DOCX one. Same graceful fallback when the LLM is unavailable.
+        try:
+            from app.services.extraction.doc_understanding import refine_document
+            content = refine_document(content)
+        except Exception:
+            pass  # never block extraction on LLM errors
+
+        return content, styling
     raise BadRequestError(f"cannot extract {ext!r}")
+
+
+async def _load_or_extract(
+    db: AsyncSession, document_id: uuid.UUID, version: int
+) -> tuple[dict, dict]:
+    """Return ``(content_json, styling_json)`` for a version, extracting only if
+    needed.
+
+    A single parse of the document produces BOTH payloads, so whenever we have
+    to extract we cache both together. This means the content/styling/extract
+    endpoints never parse the same file more than once: the first request fills
+    the cache and every other request (or the other half of the pair) is a pure
+    cache hit.
+    """
+    ver = await _version_artifact(db, document_id, version)
+    content_data = ver.content_json
+    styling_data = ver.styling_json
+    if content_data and styling_data:
+        return content_data, styling_data
+    if not ver.artifact_id:
+        raise NotFoundError("no artifact for this version")
+    art = await db.get(Artifact, ver.artifact_id)
+    content, styling = await run_sync(_extract, art.uri)
+    if not content_data:
+        content_data = content.model_dump(exclude_none=True)
+        ver.content_json = content_data
+    if not styling_data:
+        styling_data = styling.model_dump(exclude_none=True)
+        ver.styling_json = styling_data
+    await db.flush()
+    return content_data, styling_data
 
 
 @router.get("/documents/{document_id}/versions/{version}/styling.json")
 async def version_styling(
     document_id: uuid.UUID, version: int, db: AsyncSession = Depends(get_db)
 ):
-    ver = await _version_artifact(db, document_id, version)
-    if ver.styling_json:
-        return JSONResponse(ver.styling_json)
-    if not ver.artifact_id:
-        raise NotFoundError("no artifact for this version")
-    art = await db.get(Artifact, ver.artifact_id)
-    _, styling = await run_sync(_extract, art.uri)
-    styling_data = styling.model_dump(exclude_none=True)
-    # Cache so subsequent requests skip extraction
-    ver.styling_json = styling_data
-    await db.flush()
+    _, styling_data = await _load_or_extract(db, document_id, version)
     return JSONResponse(styling_data)
 
 
@@ -141,15 +185,19 @@ async def version_styling(
 async def version_content(
     document_id: uuid.UUID, version: int, db: AsyncSession = Depends(get_db)
 ):
-    ver = await _version_artifact(db, document_id, version)
-    if ver.content_json:
-        return JSONResponse(ver.content_json)
-    if not ver.artifact_id:
-        raise NotFoundError("no artifact for this version")
-    art = await db.get(Artifact, ver.artifact_id)
-    content, _ = await run_sync(_extract, art.uri)
-    content_data = content.model_dump(exclude_none=True)
-    # Cache so subsequent requests skip extraction
-    ver.content_json = content_data
-    await db.flush()
+    content_data, _ = await _load_or_extract(db, document_id, version)
     return JSONResponse(content_data)
+
+
+@router.get("/documents/{document_id}/versions/{version}/extract.json")
+async def version_extract(
+    document_id: uuid.UUID, version: int, db: AsyncSession = Depends(get_db)
+):
+    """Content + styling in ONE response from a single extraction pass.
+
+    The Extract page uses this instead of fetching content.json and styling.json
+    in parallel — which previously parsed the document twice, concurrently, and
+    roughly doubled the wait shown as "Reading document…".
+    """
+    content_data, styling_data = await _load_or_extract(db, document_id, version)
+    return JSONResponse({"content": content_data, "styling": styling_data})

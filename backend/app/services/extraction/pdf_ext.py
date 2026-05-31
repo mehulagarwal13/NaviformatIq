@@ -107,11 +107,93 @@ _BARE_NUMBER_RE = re.compile(r"^\s*\d+(\.\d+)*\.?\s*$")
 _NUMBER_PREFIX_RE = re.compile(r"^\s*((?:\d+|[A-Z])(?:\.[\dA-Za-z]+)*)\.?\s+\S")
 # Undo soft hyphenation introduced by hard line breaks: "compli- ance" → "compliance".
 _HYPHEN_LINEBREAK_RE = re.compile(r"(\w+)-\s+(\w+)")
+# A dotted leader ("......" or ". . . .") — the tell-tale of a table-of-contents
+# entry. These mirror real headings, so we keep them as plain text instead of
+# duplicating the whole TOC into the heading outline.
+_DOTTED_LEADER_RE = re.compile(r"(?:\.\s?){4,}|…{2,}")
 
 
 def _dehyphenate(text: str) -> str:
     """Repair words split by a hyphen across a line break."""
     return _HYPHEN_LINEBREAK_RE.sub(r"\1\2", text)
+
+
+# ---------------------------------------------------------------------------
+# Running header/footer + list-marker helpers
+# ---------------------------------------------------------------------------
+# PDFs have no header/footer semantics, so the page's running head ("Structure
+# and Content of Clinical Study Reports" on every page) and the page numbers
+# are extracted as ordinary body text — they pollute the content AND, worse,
+# get glued onto the first real line of each page, hiding the section headings
+# underneath. We strip them with a cross-page repetition pass.
+
+# Fraction of page height treated as the top / bottom margin "running" zone.
+_TOP_ZONE_FRAC = 0.12
+_BOTTOM_ZONE_FRAC = 0.12
+
+# A standalone page-number line: "12", "- 12 -", "Page 12", "12 / 80", "iv".
+_PAGE_NUM_RE = re.compile(
+    r"^(?:page\s+)?\d+(?:\s*(?:of|/|-|–)\s*\d+)?$"
+    r"|^[-–—\s]*\d+[-–—\s]*$"
+    r"|^[ivxlcdm]{1,7}$",
+    re.IGNORECASE,
+)
+# Opening marker of a list item: a bullet glyph, or a SINGLE-level "1." / "a)" /
+# "iv." prefix. Multi-level numbers like "2.1." deliberately do NOT match (those
+# are section headings, handled separately).
+_LIST_MARKER_RE = re.compile(
+    r"^\s*(?:[•◦▪▸‣●○►▻◆◇■□★☆⬥\-–—]\s|(?:\d+|[A-Za-z]|[ivxIVX]+)[.)]\s)"
+)
+
+
+def _norm_running(text: str) -> str:
+    """Normalize a line for cross-page repetition counting (digits → '#')."""
+    t = re.sub(r"\d+", "#", text.lower())
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def _looks_like_page_number(text: str) -> bool:
+    t = text.strip()
+    return bool(t) and len(t) <= 20 and bool(_PAGE_NUM_RE.match(t))
+
+
+def _starts_list_marker(text: str) -> bool:
+    return bool(_LIST_MARKER_RE.match(text))
+
+
+def _strip_leading_marker(
+    runs: list["TextRun"], list_type: "ListType"
+) -> tuple[list["TextRun"], Optional[str], Optional[str]]:
+    """Remove the leading list marker ("• ", "1. ", "a) ") from a list item's
+    runs and report it via ``bullet_char`` / ``number_format`` instead — matching
+    how native DOCX lists store the marker separately from the text (and avoiding
+    a doubled bullet when the document is re-rendered).
+    """
+    bullet_char: Optional[str] = None
+    number_format: Optional[str] = None
+    i = 0
+    while i < len(runs) and not (runs[i].text or "").strip():
+        i += 1
+    if i >= len(runs):
+        return runs, None, None
+    first = runs[i].text or ""
+    if list_type == ListType.BULLET:
+        m = re.match(r"\s*([•◦▪▸‣●○►▻◆◇■□★☆⬥\-–—])\s*", first)
+        if m:
+            bullet_char = m.group(1)
+            runs[i].text = first[m.end():]
+    else:
+        m = re.match(r"\s*(?:\d+|[A-Za-z]|[ivxIVX]+)[.)]\s*", first)
+        if m:
+            number_format = "decimal"
+            runs[i].text = first[m.end():]
+    # If the marker lived in its own span, that run is now empty — drop it and
+    # left-trim the run that actually carries the text.
+    if i < len(runs) and not (runs[i].text or "").strip():
+        runs = runs[:i] + runs[i + 1:]
+        if i < len(runs) and runs[i].text:
+            runs[i].text = runs[i].text.lstrip()
+    return runs, bullet_char, number_format
 
 
 def _norm_title(text: str) -> str:
@@ -236,6 +318,7 @@ class _TextSpan:
         color_hex: str,
         bbox: tuple[float, float, float, float],  # x0, y0, x1, y1
         page_num: int,
+        origin_y: float = 0.0,  # text baseline y (span "origin")
     ):
         self.text = text
         self.font_name = font_name
@@ -245,10 +328,22 @@ class _TextSpan:
         self.color_hex = color_hex
         self.bbox = bbox
         self.page_num = page_num
+        self.origin_y = origin_y
 
     @property
     def y_center(self) -> float:
         return (self.bbox[1] + self.bbox[3]) / 2
+
+    @property
+    def baseline(self) -> float:
+        """Text baseline (span origin y), falling back to the bbox bottom.
+
+        Grouping/sorting on the baseline — not the vertical centre — keeps
+        small-caps initials (a tall first letter at a larger font) in line with
+        the smaller letters that follow them, instead of sorting every large
+        initial ahead of every small letter and scrambling the heading.
+        """
+        return self.origin_y or self.bbox[3]
 
     @property
     def x0(self) -> float:
@@ -265,6 +360,12 @@ class _TextLine:
         if not self.spans:
             return 0
         return sum(s.y_center for s in self.spans) / len(self.spans)
+
+    @property
+    def baseline(self) -> float:
+        if not self.spans:
+            return 0
+        return sum(s.baseline for s in self.spans) / len(self.spans)
 
     @property
     def x0(self) -> float:
@@ -308,6 +409,18 @@ class _TextBlock:
     @property
     def x0(self) -> float:
         return min(line.x0 for line in self.lines) if self.lines else 0
+
+    @property
+    def top(self) -> float:
+        """Top y-coordinate of the block (for reading-order sorting)."""
+        tops = [s.bbox[1] for line in self.lines for s in line.spans]
+        return min(tops) if tops else 0.0
+
+    @property
+    def y_center(self) -> float:
+        if not self.lines:
+            return 0.0
+        return sum(line.y_center for line in self.lines) / len(self.lines)
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +477,9 @@ class PDFExtractor:
         # ---- PDF outline (bookmarks) → strongest heading signal ----
         toc_index = self._build_toc_index(fitz_doc)
 
+        # ---- Running headers / footers + page numbers (cross-page repetition) ----
+        running_lines = self._detect_running_lines(fitz_doc)
+
         # ---- Extract text blocks per page ----
         all_elements: list[ContentElement] = []
 
@@ -372,20 +488,22 @@ class PDFExtractor:
             plumber_page = plumber_pdf.pages[page_num] if page_num < len(plumber_pdf.pages) else None
 
             # 1) Extract tables (so we can exclude their regions from text)
-            table_elements, table_bboxes = self._extract_tables(plumber_page, page_num)
+            table_items, table_bboxes = self._extract_tables(plumber_page, page_num)
 
-            # 2) Extract text blocks (excluding table regions)
-            text_blocks = self._extract_text_blocks(fitz_page, page_num, table_bboxes)
+            # 2) Extract text blocks (excluding table regions + running head/foot)
+            text_blocks = self._extract_text_blocks(
+                fitz_page, page_num, table_bboxes, running_lines
+            )
 
-            # 3) Extract images
-            image_elements = self._extract_images(fitz_page, page_num)
+            # 3) Extract images (with on-page position)
+            image_items = self._extract_images(fitz_page, page_num)
 
-            # 4) Convert text blocks to ContentElements
-            text_elements = self._blocks_to_elements(text_blocks, font_stats, toc_index)
+            # 4) Convert text blocks to positioned ContentElements
+            text_items = self._blocks_to_elements(text_blocks, font_stats, toc_index)
 
-            # 5) Merge all elements in reading order (by y-position)
+            # 5) Interleave everything in true reading order (top→bottom, left→right)
             page_elements = self._merge_in_reading_order(
-                text_elements, table_elements, image_elements
+                text_items, table_items, image_items
             )
             all_elements.extend(page_elements)
 
@@ -469,6 +587,7 @@ class PDFExtractor:
     def _analyze_fonts(self, doc: fitz.Document) -> dict:
         """Analyze font size distribution across the document to detect body vs heading text."""
         size_counter: Counter = Counter()
+        left_counter: Counter = Counter()
         all_sizes: list[float] = []
 
         for page in doc:
@@ -477,6 +596,9 @@ class PDFExtractor:
                 if block.get("type") != 0:
                     continue
                 for line in block.get("lines", []):
+                    lb = line.get("bbox")
+                    if lb and any(s.get("text", "").strip() for s in line.get("spans", [])):
+                        left_counter[round(lb[0])] += 1
                     for span in line.get("spans", []):
                         text = span.get("text", "").strip()
                         if text:
@@ -485,10 +607,13 @@ class PDFExtractor:
                             all_sizes.append(size)
 
         if not size_counter:
-            return {"body_size": 12.0, "heading_thresholds": {}}
+            return {"body_size": 12.0, "heading_thresholds": {}, "body_left": 0.0}
 
         # Body size = most common font size
         body_size = size_counter.most_common(1)[0][0]
+
+        # Body left edge = most common line-start x (baseline for list indentation)
+        body_left = float(left_counter.most_common(1)[0][0]) if left_counter else 0.0
 
         # Heading thresholds: sizes larger than body size
         larger_sizes = sorted([s for s in size_counter.keys() if s > body_size], reverse=True)
@@ -500,6 +625,7 @@ class PDFExtractor:
         return {
             "body_size": body_size,
             "heading_thresholds": heading_thresholds,
+            "body_left": body_left,
         }
 
     def _build_toc_index(self, doc: fitz.Document) -> dict[tuple[int, str], int]:
@@ -524,6 +650,65 @@ class PDFExtractor:
                 idx[(page, norm)] = level
         return idx
 
+    def _detect_running_lines(self, doc: fitz.Document) -> set[str]:
+        """Find lines that repeat in the top/bottom margin zone across pages.
+
+        These are the document's running header and footer (e.g. the title
+        repeated on every page). A normalized line (digits collapsed to '#')
+        that appears in a margin zone on at least half the pages — or at least
+        three — is treated as a running line and suppressed during extraction.
+        Returns an empty set for documents too short to judge (< 3 pages); pure
+        page-number lines are still stripped separately by ``_looks_like_page_number``.
+        """
+        n_pages = len(doc)
+        if n_pages < 3:
+            return set()
+        counter: Counter = Counter()
+        for page in doc:
+            height = page.rect.height or 1.0
+            top_zone = height * _TOP_ZONE_FRAC
+            bot_zone = height * (1 - _BOTTOM_ZONE_FRAC)
+            try:
+                text_dict = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
+            except Exception:
+                continue
+            seen: set[str] = set()
+            for block in text_dict.get("blocks", []):
+                if block.get("type") != 0:
+                    continue
+                for line in block.get("lines", []):
+                    lb = line.get("bbox", (0, 0, 0, 0))
+                    y_center = (lb[1] + lb[3]) / 2
+                    if top_zone < y_center < bot_zone:
+                        continue  # not in a margin zone
+                    txt = "".join(s.get("text", "") for s in line.get("spans", []))
+                    norm = _norm_running(txt)
+                    if norm and len(norm) <= 120 and norm not in seen:
+                        counter[norm] += 1
+                        seen.add(norm)
+        threshold = max(3, int(n_pages * 0.5))
+        return {norm for norm, count in counter.items() if count >= threshold}
+
+    def _is_running_line(
+        self,
+        line: "_TextLine",
+        top_zone: float,
+        bot_zone: float,
+        running_lines: set[str],
+    ) -> bool:
+        """True when a line is a running header/footer or a page number sitting
+        in a margin zone — i.e. it should be dropped from the body content."""
+        if not line.spans:
+            return False
+        if top_zone < line.y_center < bot_zone:
+            return False  # inside the body, never a running line
+        txt = line.text.strip()
+        if not txt:
+            return False
+        if _looks_like_page_number(txt):
+            return True
+        return _norm_running(txt) in running_lines
+
     # ------------------------------------------------------------------
     # Text extraction
     # ------------------------------------------------------------------
@@ -533,8 +718,14 @@ class PDFExtractor:
         page: fitz.Page,
         page_num: int,
         exclude_bboxes: list[tuple[float, float, float, float]],
+        running_lines: Optional[set[str]] = None,
     ) -> list[_TextBlock]:
-        """Extract text from a page, excluding table regions, and group into blocks."""
+        """Extract text from a page, excluding table regions + running
+        headers/footers, and group the remaining lines into blocks."""
+        running_lines = running_lines or set()
+        page_height = page.rect.height or 1.0
+        top_zone = page_height * _TOP_ZONE_FRAC
+        bot_zone = page_height * (1 - _BOTTOM_ZONE_FRAC)
         text_dict = page.get_text("dict", flags=fitz.TEXT_PRESERVE_WHITESPACE)
         spans: list[_TextSpan] = []
 
@@ -568,6 +759,7 @@ class PDFExtractor:
                     color_hex = _fitz_color_to_hex(color_int)
 
                     bbox = tuple(span_data.get("bbox", (0, 0, 0, 0)))
+                    origin_y = float(span_data.get("origin", (0.0, 0.0))[1])
 
                     spans.append(_TextSpan(
                         text=text,
@@ -578,10 +770,20 @@ class PDFExtractor:
                         color_hex=color_hex,
                         bbox=bbox,
                         page_num=page_num,
+                        origin_y=origin_y,
                     ))
 
         # Group spans into lines (same y-center within tolerance)
         lines = self._group_spans_into_lines(spans)
+
+        # Drop running headers/footers and page numbers living in the margin
+        # zones — otherwise they get glued onto the first real line of the page
+        # and hide the section heading underneath.
+        lines = [
+            ln
+            for ln in lines
+            if not self._is_running_line(ln, top_zone, bot_zone, running_lines)
+        ]
 
         # Group lines into blocks (paragraphs) based on spacing
         blocks = self._group_lines_into_blocks(lines, page_num)
@@ -589,19 +791,25 @@ class PDFExtractor:
         return blocks
 
     def _group_spans_into_lines(self, spans: list[_TextSpan]) -> list[_TextLine]:
-        """Group spans with similar y-center into lines."""
+        """Group spans sharing a text baseline into lines.
+
+        Sorting/grouping on the baseline (not the vertical centre) is what keeps
+        small-caps headings readable: a 14pt initial and the 11pt letters after
+        it share one baseline, so they stay interleaved by x-position rather than
+        every large initial sorting ahead of every small letter.
+        """
         if not spans:
             return []
 
-        # Sort by y-center, then x
-        spans.sort(key=lambda s: (round(s.y_center, 1), s.x0))
+        # Sort by baseline, then x
+        spans.sort(key=lambda s: (round(s.baseline, 1), s.x0))
 
         lines: list[_TextLine] = []
         current_line = _TextLine()
         current_line.spans.append(spans[0])
 
         for span in spans[1:]:
-            if abs(span.y_center - current_line.y_center) < 3.0:  # same line tolerance
+            if abs(span.baseline - current_line.baseline) < 3.0:  # same line tolerance
                 current_line.spans.append(span)
             else:
                 lines.append(current_line)
@@ -640,8 +848,17 @@ class PDFExtractor:
             # If gap > 1.5x line height or significant font size change → new block
             font_size_changed = abs(curr_line.max_font_size - prev_line.max_font_size) > 2.0
             large_gap = gap > avg_line_height * 1.2
+            # A line that opens with a list marker ("• ", "1. ", "a) ") starts a
+            # new list item — otherwise a tightly-spaced list collapses into one
+            # block and only the first marker is ever seen.
+            starts_item = _starts_list_marker(curr_line.text)
+            # A bold→regular (or regular→bold) transition is a strong paragraph
+            # boundary: it splits a bold heading from the body text that follows
+            # it on the next line, so the heading can be recognized on its own
+            # instead of being buried inside a paragraph.
+            bold_changed = prev_line.dominant_bold != curr_line.dominant_bold
 
-            if large_gap or font_size_changed:
+            if large_gap or font_size_changed or starts_item or bold_changed:
                 blocks.append(current_block)
                 current_block = _TextBlock()
                 current_block.page_num = page_num
@@ -685,12 +902,12 @@ class PDFExtractor:
         self,
         page: Optional[pdfplumber.page.Page],
         page_num: int,
-    ) -> tuple[list[ContentElement], list[tuple[float, float, float, float]]]:
-        """Extract tables from a pdfplumber page."""
+    ) -> tuple[list[tuple[float, float, ContentElement]], list[tuple[float, float, float, float]]]:
+        """Extract tables from a pdfplumber page as ``(top, left, element)`` items."""
         if page is None:
             return [], []
 
-        elements: list[ContentElement] = []
+        items: list[tuple[float, float, ContentElement]] = []
         bboxes: list[tuple[float, float, float, float]] = []
 
         try:
@@ -733,26 +950,32 @@ class PDFExtractor:
                     )
                 rows.append(TableRow(cells=cells, is_header=(row_idx == 0 and has_header)))
 
-            elements.append(ContentElement(
-                type=ElementType.TABLE,
-                rows=rows,
-                table_style_ref=table_style_key,
+            items.append((
+                float(bbox[1]),  # top
+                float(bbox[0]),  # left
+                ContentElement(
+                    type=ElementType.TABLE,
+                    rows=rows,
+                    table_style_ref=table_style_key,
+                ),
             ))
 
-        return elements, bboxes
+        return items, bboxes
 
     # ------------------------------------------------------------------
     # Image extraction
     # ------------------------------------------------------------------
 
-    def _extract_images(self, page: fitz.Page, page_num: int) -> list[ContentElement]:
-        """Extract images from a PyMuPDF page."""
-        elements: list[ContentElement] = []
+    def _extract_images(
+        self, page: fitz.Page, page_num: int
+    ) -> list[tuple[float, float, ContentElement]]:
+        """Extract images from a PyMuPDF page as ``(top, left, element)`` items."""
+        items: list[tuple[float, float, ContentElement]] = []
 
         try:
             image_list = page.get_images(full=True)
         except Exception:
-            return elements
+            return items
 
         for img_info in image_list:
             xref = img_info[0]
@@ -772,18 +995,33 @@ class PDFExtractor:
                 width_inches = round(width / 96, 4) if width else None
                 height_inches = round(height / 96, 4) if height else None
 
-                elements.append(ContentElement(
-                    type=ElementType.IMAGE,
-                    data_base64=img_b64,
-                    image_format=img_ext,
-                    width_inches=width_inches,
-                    height_inches=height_inches,
-                    image_position=ImagePosition.INLINE,
+                # On-page placement → reading-order position. When the rect
+                # can't be resolved, sink the image to the bottom of the page.
+                top, left = 1e9, 0.0
+                try:
+                    rects = page.get_image_rects(xref)
+                    if rects:
+                        top = min(r.y0 for r in rects)
+                        left = min(r.x0 for r in rects)
+                except Exception:
+                    pass
+
+                items.append((
+                    top,
+                    left,
+                    ContentElement(
+                        type=ElementType.IMAGE,
+                        data_base64=img_b64,
+                        image_format=img_ext,
+                        width_inches=width_inches,
+                        height_inches=height_inches,
+                        image_position=ImagePosition.INLINE,
+                    ),
                 ))
             except Exception:
                 continue
 
-        return elements
+        return items
 
     # ------------------------------------------------------------------
     # Convert text blocks to ContentElements
@@ -794,11 +1032,13 @@ class PDFExtractor:
         blocks: list[_TextBlock],
         font_stats: dict,
         toc_index: Optional[dict] = None,
-    ) -> list[ContentElement]:
-        """Convert text blocks to ContentElements, detecting headings and lists."""
-        elements: list[ContentElement] = []
+    ) -> list[tuple[float, float, ContentElement]]:
+        """Convert text blocks to positioned ``(top, left, element)`` items,
+        detecting headings and lists."""
+        items: list[tuple[float, float, ContentElement]] = []
         body_size = font_stats["body_size"]
         heading_thresholds = font_stats["heading_thresholds"]
+        body_left = font_stats.get("body_left", 0.0)
         toc_index = toc_index or {}
 
         for block in blocks:
@@ -831,29 +1071,40 @@ class PDFExtractor:
                 body_size, heading_thresholds, toc_index,
             )
 
+            # A table-of-contents entry ("1. TITLE PAGE......5") mirrors a real
+            # heading but isn't one — keep it as plain text so the outline holds
+            # only genuine headings.
+            is_toc_entry = bool(_DOTTED_LEADER_RE.search(text))
+
             heading_level = None
             short_enough = (
                 len(text) <= MAX_HEADING_CHARS
                 and len(text.split()) <= MAX_HEADING_WORDS
                 and not _BARE_NUMBER_RE.match(text)
             )
-            if short_enough and (legacy_level is not None or score >= HEADING_CONFIDENCE_THRESHOLD):
+            if (
+                short_enough
+                and not is_toc_entry
+                and (legacy_level is not None or score >= HEADING_CONFIDENCE_THRESHOLD)
+            ):
                 heading_level = max(1, min(level_hint or legacy_level or 1, 9))
 
             # ---- Detect list ----
             list_type = None
             list_level = None
-            bullet_char = None
-            number_format = None
 
-            if _BULLET_PATTERNS.match(text):
+            if is_toc_entry:
+                pass  # neither heading nor list — falls through to paragraph
+            elif _BULLET_PATTERNS.match(text):
                 list_type = ListType.BULLET
-                list_level = 0
-                bullet_char = text.strip()[0]
             elif _NUMBERED_PATTERNS.match(text):
                 list_type = ListType.NUMBERED
-                list_level = 0
-                number_format = "decimal"
+
+            if list_type is not None:
+                # Nesting level from how far the item is indented past the body
+                # left edge (~18pt ≈ one indent step). Flat lists stay at 0.
+                indent = block.x0 - body_left
+                list_level = 0 if indent < 12 else min(int(round(indent / 18.0)), 5)
 
             # ---- Build runs from spans ----
             runs: list[TextRun] = []
@@ -885,14 +1136,19 @@ class PDFExtractor:
 
             # ---- Create element ----
             if heading_level is not None:
-                elements.append(ContentElement(
+                element = ContentElement(
                     type=ElementType.HEADING,
                     level=heading_level,
                     content=runs,
                     style_ref=para_key,
-                ))
+                )
             elif list_type is not None:
-                elements.append(ContentElement(
+                # Move the marker out of the text into bullet_char/number_format
+                # so a re-render doesn't show a doubled bullet.
+                runs, bullet_char, number_format = _strip_leading_marker(runs, list_type)
+                if not runs:
+                    continue
+                element = ContentElement(
                     type=ElementType.LIST_ITEM,
                     content=runs,
                     style_ref=para_key,
@@ -900,15 +1156,17 @@ class PDFExtractor:
                     list_level=list_level,
                     bullet_char=bullet_char,
                     number_format=number_format,
-                ))
+                )
             else:
-                elements.append(ContentElement(
+                element = ContentElement(
                     type=ElementType.PARAGRAPH,
                     content=runs,
                     style_ref=para_key,
-                ))
+                )
 
-        return elements
+            items.append((block.top, block.x0, element))
+
+        return items
 
     # ------------------------------------------------------------------
     # Merge elements in reading order
@@ -916,17 +1174,21 @@ class PDFExtractor:
 
     def _merge_in_reading_order(
         self,
-        text_elements: list[ContentElement],
-        table_elements: list[ContentElement],
-        image_elements: list[ContentElement],
+        *positioned_lists: list[tuple[float, float, ContentElement]],
     ) -> list[ContentElement]:
-        """Merge different element types in approximate reading order.
-        
-        For now, we use: text first, then tables, then images.
-        A more advanced approach would track y-coordinates, but this is
-        a good default for most single-column documents.
+        """Merge positioned ``(top, left, element)`` items into true reading
+        order — top→bottom, then left→right.
+
+        This replaces the old "all text, then all tables, then all images"
+        concatenation, which shoved every table and image to the end of its
+        page regardless of where it actually appeared in the text flow. The
+        left tiebreaker also gives a sensible order to items sharing a row.
         """
-        return text_elements + table_elements + image_elements
+        items: list[tuple[float, float, ContentElement]] = []
+        for lst in positioned_lists:
+            items.extend(lst)
+        items.sort(key=lambda it: (it[0], it[1]))
+        return [element for _, _, element in items]
 
     # ------------------------------------------------------------------
     # Style registration

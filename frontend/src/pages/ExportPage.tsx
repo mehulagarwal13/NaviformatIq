@@ -4,10 +4,12 @@ import { WizardLayout } from "@/components/wizard/WizardLayout";
 import { ExportCatalog } from "@/components/wizard/ExportCatalog";
 import { RunProgress } from "@/components/wizard/RunProgress";
 import { NeedsSourcePanel, ErrorPanel } from "@/components/wizard/States";
-import { CheckCircleIcon, DownloadIcon, FileTextIcon } from "@/components/icons/Icons";
+import { DownloadIcon, FileTextIcon } from "@/components/icons/Icons";
 import { useDocument } from "@/context/DocumentContext";
 import { useRun } from "@/lib/useRun";
 import { pathForStep } from "@/lib/stepRouting";
+import { sectionChanged } from "@/lib/docBlocks";
+import type { RunDetail } from "@/types/api";
 
 /**
  * Export page — the terminal step for every workflow.
@@ -79,9 +81,7 @@ export function ExportPage() {
     );
   }
 
-  const changeCount = run.diff.length;
-  const score =
-    run.compliance_score != null ? `${Math.round(run.compliance_score * 100)}%` : null;
+  const summaryRows = buildSummaryRows(run, source.filename);
 
   return (
     <WizardLayout
@@ -95,7 +95,7 @@ export function ExportPage() {
           <div className="nf-card p-6">
             <header className="mb-5 flex items-center gap-3">
               <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 ring-1 ring-inset ring-emerald-100">
-                <CheckCircleIcon className="h-6 w-6" />
+                <DownloadIcon className="h-6 w-6" />
               </span>
               <div>
                 <h2 className="text-base font-bold text-ink-800">Ready to download</h2>
@@ -114,22 +114,76 @@ export function ExportPage() {
           <div className="nf-card p-5">
             <h3 className="mb-3 text-sm font-bold text-ink-800">Summary</h3>
             <dl className="space-y-2.5 text-[13px]">
-              <SummaryRow icon={<FileTextIcon className="h-4 w-4" />} label="Document" value={source.filename} />
-              <SummaryRow label="Workflow" value={run.flow} />
-              {run.mode && <SummaryRow label="Mode" value={run.mode} />}
-              {score && <SummaryRow label="Compliance" value={score} />}
-              {changeCount > 0 && (
-                <SummaryRow label="Sections changed" value={String(changeCount)} />
-              )}
-              {run.warnings.length > 0 && (
-                <SummaryRow label="Warnings" value={String(run.warnings.length)} />
-              )}
+              {summaryRows.map((row) => (
+                <SummaryRow
+                  key={row.label}
+                  icon={row.icon ? <FileTextIcon className="h-4 w-4" /> : undefined}
+                  label={row.label}
+                  value={row.value}
+                />
+              ))}
             </dl>
           </div>
         </aside>
       </div>
     </WizardLayout>
   );
+}
+
+type SummaryRowData = { label: string; value: string; icon?: boolean };
+
+/** Human-readable name for the task that produced this output. */
+function humanizeTask(flow: string, mode?: string | null): string {
+  if (flow === "regenerate") return "New version";
+  if (flow === "style") return "Style update";
+  if (flow === "compliance") return mode === "check" ? "Compliance check" : "Compliance fix";
+  return flow;
+}
+
+const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/**
+ * Build a compact, flow-aware summary: always the document + task, then only
+ * the few facts that are meaningful for *this* kind of run. No raw warning
+ * counts or out-of-context compliance scores.
+ */
+function buildSummaryRows(run: RunDetail, filename: string): SummaryRowData[] {
+  const rows: SummaryRowData[] = [
+    { label: "Document", value: filename, icon: true },
+    { label: "Task", value: humanizeTask(run.flow, run.mode) },
+  ];
+
+  if (run.flow === "compliance") {
+    const findings = run.compliance?.findings.length ?? run.flags.length;
+    rows.push({ label: "Findings", value: findings ? String(findings) : "None" });
+    const critical = run.compliance?.severity_counts?.critical ?? 0;
+    if (critical > 0) rows.push({ label: "Critical issues", value: String(critical) });
+    const guideline = run.compliance?.guideline?.code || run.compliance?.guideline?.title;
+    if (guideline) rows.push({ label: "Guideline", value: guideline });
+    return rows;
+  }
+
+  if (run.flow === "style") {
+    const s = run.style_interpretation?.structure;
+    const bits: string[] = [];
+    if (s?.headings) bits.push(plural(s.headings, "heading"));
+    if (s?.list_items) bits.push(plural(s.list_items, "list item"));
+    if (s?.tables) bits.push(plural(s.tables, "table"));
+    if (bits.length) rows.push({ label: "Restyled", value: bits.join(" · ") });
+    const kind = run.style_interpretation?.mode_used;
+    if (kind) rows.push({ label: "Style source", value: kind === "guideline" ? "Guideline" : "Example" });
+    return rows;
+  }
+
+  // regenerate (new version)
+  const profile = run.doc_profile;
+  if (profile?.doc_type) rows.push({ label: "Type", value: profile.doc_type });
+  if (profile?.version && profile?.new_version && profile.version !== profile.new_version) {
+    rows.push({ label: "Version", value: `${profile.version} → ${profile.new_version}` });
+  }
+  const changed = run.diff.filter((d) => sectionChanged(d.original, d.proposed)).length;
+  rows.push({ label: "Sections changed", value: changed > 0 ? String(changed) : "None" });
+  return rows;
 }
 
 function SummaryRow({

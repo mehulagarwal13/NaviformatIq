@@ -30,11 +30,13 @@ import { updateProject } from "@/lib/api";
 export interface DocRef {
   documentId: string;
   artifactId: string;
-  version: number;
+  version: number; // backend storage version (always 1 per upload)
   filename: string;
   kind: FileKind; // "docx" | "pdf"
   size?: number;
   uploadedAt?: string; // ISO
+  /** User-entered document version label (e.g. "9") — the second-version flow. */
+  versionLabel?: string;
 }
 
 export interface StepCompletion {
@@ -65,8 +67,20 @@ interface PipelineState {
   source: DocRef | null;
   /** Style source (Update-Style flow) or optional structure template. */
   secondary: DocRef | null;
+  /**
+   * Generate-New-Version flow: other uploaded versions of the same document,
+   * used purely as context (what changed across revisions). `source` is the
+   * highest-version upload; these are the rest.
+   */
+  contextDocs: DocRef[];
+  /** Generate-New-Version flow: the new version number (max uploaded + 1). */
+  targetVersion: number | null;
   /** Id of the in-flight (or last) flow run. */
   runId: string | null;
+  /** Compliance: selected domain (e.g. "pharma"). */
+  domainId: string | null;
+  /** Compliance: selected pre-loaded guideline id (e.g. ICH E3). */
+  guidelineId: string | null;
   completion: StepCompletion;
 }
 
@@ -74,7 +88,11 @@ const emptyState: PipelineState = {
   project: null,
   source: null,
   secondary: null,
+  contextDocs: [],
+  targetVersion: null,
   runId: null,
+  domainId: null,
+  guidelineId: null,
   completion: initialCompletion,
 };
 
@@ -82,12 +100,19 @@ interface DocumentContextValue extends PipelineState {
   setProject: (p: PipelineState["project"]) => void;
   setSource: (d: DocRef | null) => void;
   setSecondary: (d: DocRef | null) => void;
+  setContextDocs: (docs: DocRef[]) => void;
+  setTargetVersion: (v: number | null) => void;
   setRunId: (id: string | null) => void;
+  /** Compliance: domain + guideline selection (persisted to project meta). */
+  setDomainId: (id: string | null) => void;
+  setGuidelineId: (id: string | null) => void;
   markComplete: (step: keyof StepCompletion) => void;
   /** Track which wizard page the user is on (persisted to backend). */
   setCurrentStep: (step: string) => void;
   /** Restore completion flags from backend data (used when reopening a project). */
   hydrateCompletion: (completion: Record<string, boolean>) => void;
+  /** Restore domain/guideline selection from project meta (on reopen). */
+  hydrateSelection: (meta: Record<string, unknown> | null | undefined) => void;
   reset: () => void;
 }
 
@@ -138,8 +163,41 @@ export function DocumentProvider({ children }: { children: ReactNode }) {
     (secondary: DocRef | null) => setState((s) => ({ ...s, secondary })),
     []
   );
+  const setContextDocs = useCallback(
+    (contextDocs: DocRef[]) => setState((s) => ({ ...s, contextDocs })),
+    []
+  );
+  const setTargetVersion = useCallback(
+    (targetVersion: number | null) => setState((s) => ({ ...s, targetVersion })),
+    []
+  );
   const setRunId = useCallback(
     (runId: string | null) => setState((s) => ({ ...s, runId })),
+    []
+  );
+
+  const setDomainId = useCallback(
+    (domainId: string | null) =>
+      setState((s) => {
+        if (s.project?.id) {
+          updateProject(s.project.id, {
+            meta: { domain_id: domainId, guideline_id: s.guidelineId },
+          }).catch(() => {});
+        }
+        return { ...s, domainId };
+      }),
+    []
+  );
+  const setGuidelineId = useCallback(
+    (guidelineId: string | null) =>
+      setState((s) => {
+        if (s.project?.id) {
+          updateProject(s.project.id, {
+            meta: { domain_id: s.domainId, guideline_id: guidelineId },
+          }).catch(() => {});
+        }
+        return { ...s, guidelineId };
+      }),
     []
   );
 
@@ -188,6 +246,20 @@ export function DocumentProvider({ children }: { children: ReactNode }) {
     []
   );
 
+  const hydrateSelection = useCallback(
+    (meta: Record<string, unknown> | null | undefined) => {
+      if (!meta) return;
+      const domainId = (meta.domain_id as string) ?? null;
+      const guidelineId = (meta.guideline_id as string) ?? null;
+      setState((s) => ({
+        ...s,
+        domainId: domainId ?? s.domainId,
+        guidelineId: guidelineId ?? s.guidelineId,
+      }));
+    },
+    []
+  );
+
   const reset = useCallback(() => setState(emptyState), []);
 
   const value = useMemo<DocumentContextValue>(
@@ -196,13 +268,18 @@ export function DocumentProvider({ children }: { children: ReactNode }) {
       setProject,
       setSource,
       setSecondary,
+      setContextDocs,
+      setTargetVersion,
       setRunId,
+      setDomainId,
+      setGuidelineId,
       markComplete,
       setCurrentStep,
       hydrateCompletion,
+      hydrateSelection,
       reset,
     }),
-    [state, setProject, setSource, setSecondary, setRunId, markComplete, setCurrentStep, hydrateCompletion, reset]
+    [state, setProject, setSource, setSecondary, setContextDocs, setTargetVersion, setRunId, setDomainId, setGuidelineId, markComplete, setCurrentStep, hydrateCompletion, hydrateSelection, reset]
   );
 
   return (

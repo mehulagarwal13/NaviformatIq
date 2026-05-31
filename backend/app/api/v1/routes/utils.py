@@ -3,6 +3,7 @@ agent and external callers."""
 from __future__ import annotations
 
 import io
+import re
 
 from fastapi import APIRouter, File, Form, UploadFile
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -11,6 +12,14 @@ from app.agents.nodes.common import DOCX_MIME
 from app.core.concurrency import run_sync
 from app.core.exceptions import BadRequestError
 from app.schemas.document_model import ApplyRequest
+from app.storage.base import content_disposition
+
+_DOC_EXT_RE = re.compile(r"\.(docx|pdf|doc|txt)$", re.IGNORECASE)
+
+
+def _stem(filename: str | None, fallback: str = "document") -> str:
+    """Original name minus its extension, for building a download filename."""
+    return _DOC_EXT_RE.sub("", (filename or "").strip()) or fallback
 
 router = APIRouter(prefix="/api/v1", tags=["Utilities"])
 
@@ -57,7 +66,7 @@ async def apply_docx(req: ApplyRequest):
     return StreamingResponse(
         stream,
         media_type=DOCX_MIME,
-        headers={"Content-Disposition": 'attachment; filename="document.docx"'},
+        headers={"Content-Disposition": content_disposition("document.docx")},
     )
 
 
@@ -87,10 +96,11 @@ async def style_transfer_ep(
         ).docx_bytes
 
     out = await run_sync(_do)
+    download_name = f"{_stem(content_source.filename)}-styled.docx"
     return StreamingResponse(
         io.BytesIO(out),
         media_type=DOCX_MIME,
-        headers={"Content-Disposition": 'attachment; filename="style_transferred.docx"'},
+        headers={"Content-Disposition": content_disposition(download_name)},
     )
 
 

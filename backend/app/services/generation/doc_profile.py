@@ -227,12 +227,17 @@ def build_profile_and_updates(
     draft,
     *,
     version_bump: str = "minor",     # "minor" | "major" | "none"
+    target_version: Optional[str] = None,  # explicit new version; overrides bump
     change_summary: str = "",
     update_dates: bool = True,
     today: Optional[datetime] = None,
     use_llm: Optional[bool] = None,
 ) -> dict:
     """Profile the draft and plan auto field-updates for the new version.
+
+    When ``target_version`` is given (e.g. the user uploaded versions 9 and 2,
+    so the new document is "10") it is used verbatim as the new version number;
+    otherwise the masthead version is bumped per ``version_bump``.
 
     Returns ``{profile, field_updates, context_str, notes}``."""
     today = today or datetime.now(timezone.utc)
@@ -280,18 +285,26 @@ def build_profile_and_updates(
     replacements: list[dict] = []
     notes: list[str] = []
 
+    # Decide the new version: an explicit target wins (e.g. max uploaded + 1);
+    # otherwise bump the detected masthead version per ``version_bump``.
+    target = (target_version or "").strip()
     new_version = None
-    if version and version_bump in ("minor", "major"):
+    if target:
+        new_version = target
+    elif version and version_bump in ("minor", "major"):
         new_version = _bump_version(version, version_bump)
-        if new_version != version and version_ctx:
-            replacements.append({
-                "label": "Version",
-                "find": version_ctx,
-                "replace": version_ctx.replace(version, new_version),
-            })
+
+    # Rewrite the version string in the masthead only when we detected one and
+    # are actually changing it.
+    if new_version and version and version_ctx and new_version != version:
+        replacements.append({
+            "label": "Version",
+            "find": version_ctx,
+            "replace": version_ctx.replace(version, new_version),
+        })
 
     new_date = None
-    if eff_date and update_dates and version_bump != "none":
+    if eff_date and update_dates and (new_version is not None or version_bump != "none"):
         new_date = _reformat_today(eff_date, today)
         if new_date != eff_date and eff_ctx:
             replacements.append({

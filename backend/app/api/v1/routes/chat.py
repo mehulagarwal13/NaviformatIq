@@ -12,6 +12,8 @@ from app.core.concurrency import run_sync
 from app.core.exceptions import NotFoundError
 from app.deps import get_db, resolve_artifact_uri
 from app.models.chat import ChatMessage, ChatSession
+from app.models.compliance import ComplianceFinding, Guideline
+from app.models.run import Run
 from app.schemas.api import (
     ChatMessageCreate,
     ChatMessageRead,
@@ -22,11 +24,54 @@ from app.schemas.api import (
 
 router = APIRouter(prefix="/api/v1/chat", tags=["Chat"])
 
+_SEV_RANK = {"critical": 0, "major": 1, "minor": 2, "info": 3}
+
+
+async def _compliance_context(db: AsyncSession, run_id: uuid.UUID) -> str:
+    """A compact digest of an audit run's scores + open issues for chat grounding."""
+    run = await db.get(Run, run_id)
+    if not run:
+        return ""
+    comp = (run.state or {}).get("compliance") or {}
+    lines: list[str] = []
+    if comp:
+        lines.append(
+            f"Overall: {round((comp.get('overall_score') or 0) * 100)}% "
+            f"({comp.get('status_label')}). Severity counts: {comp.get('severity_counts')}."
+        )
+        weak = [s for s in (comp.get("per_section") or []) if (s.get("findings_count") or 0) > 0]
+        if weak:
+            lines.append("Sections with issues: " + ", ".join(
+                f"{s.get('section')} {s.get('title','')} ({s.get('findings_count')})" for s in weak[:12]
+            ))
+    rows = (
+        await db.execute(
+            select(ComplianceFinding).where(
+                ComplianceFinding.run_id == run_id,
+                ComplianceFinding.status.in_(["non_compliant", "partial"]),
+            )
+        )
+    ).scalars().all()
+    rows = sorted(rows, key=lambda r: _SEV_RANK.get(r.severity, 9))[:60]
+    if rows:
+        lines.append("\nTop open findings (section | severity/dimension | requirement → fix):")
+        for r in rows:
+            fix = (r.suggested_fix or "").strip()
+            lines.append(
+                f"- [{r.section_no}] {r.severity}/{r.dimension}: {r.requirement_title}"
+                + (f" → {fix[:160]}" if fix else "")
+            )
+    return "\n".join(lines)[:6000]
+
 
 @router.post("/sessions", response_model=ChatSessionRead)
 async def create_session(body: ChatSessionCreate, db: AsyncSession = Depends(get_db)):
     cs = ChatSession(
-        project_id=body.project_id, title=body.title, subject_document_id=body.subject_document_id
+        project_id=body.project_id,
+        title=body.title,
+        subject_document_id=body.subject_document_id,
+        subject_run_id=body.subject_run_id,
+        guideline_id=body.guideline_id,
     )
     db.add(cs)
     await db.flush()
@@ -77,6 +122,17 @@ async def post_message(
             db, artifact_id=body.subject_artifact_id, document_id=subj_doc
         )
 
+    # Compliance grounding: resolve the guideline code + an audit findings digest.
+    guideline_code = None
+    gid = body.guideline_id or cs.guideline_id
+    if gid:
+        g = await db.get(Guideline, gid)
+        guideline_code = g.code if g else None
+    compliance_context = None
+    run_id = body.subject_run_id or cs.subject_run_id
+    if run_id:
+        compliance_context = await _compliance_context(db, run_id)
+
     prior = (
         await db.execute(
             select(ChatMessage)
@@ -90,7 +146,12 @@ async def post_message(
     await db.flush()
 
     result = await run_sync(
-        run_chat_agent, body.message, subject_uri=subject_uri, history=history
+        run_chat_agent,
+        body.message,
+        subject_uri=subject_uri,
+        history=history,
+        guideline_code=guideline_code,
+        compliance_context=compliance_context,
     )
     answer = result.get("answer", "")
     steps = result.get("steps", [])

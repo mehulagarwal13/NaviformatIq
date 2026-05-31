@@ -8,6 +8,12 @@ from app.models.run import Run  # noqa: F401
 from app.models.artifact import Artifact  # noqa: F401
 from app.models.chat import ChatMessage, ChatSession  # noqa: F401
 from app.models.domain_profile import DomainProfileRow  # noqa: F401
+from app.models.compliance import (  # noqa: F401
+    ComplianceFinding,
+    ComplianceReport,
+    Guideline,
+    GuidelineRequirement,
+)
 
 __all__ = [
     "Base",
@@ -19,4 +25,8 @@ __all__ = [
     "ChatSession",
     "ChatMessage",
     "DomainProfileRow",
+    "Guideline",
+    "GuidelineRequirement",
+    "ComplianceFinding",
+    "ComplianceReport",
 ]

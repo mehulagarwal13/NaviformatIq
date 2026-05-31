@@ -50,6 +50,21 @@ def _classify_md_line(raw: str) -> tuple[str, int, str]:
     return "body", 0, raw.strip()
 
 
+def _is_table_row(line: str) -> bool:
+    """A pipe-delimited markdown row, e.g. ``| Version | Date |``."""
+    s = line.strip()
+    return s.startswith("|") and s.endswith("|") and s.count("|") >= 2
+
+
+def _body_lines(text: str) -> list[str]:
+    """Non-empty lines of body text, EXCLUDING markdown table rows.
+
+    Table content is shown in the review/preview as ``| a | b |`` rows, but the
+    real table is carried over verbatim by the renderer — so we drop those rows
+    here to avoid duplicating the table as stray pipe-text paragraphs."""
+    return [ln for ln in (text or "").split("\n") if ln.strip() and not _is_table_row(ln)]
+
+
 def _remove_numpr(p: Paragraph) -> None:
     pPr = p._p.find(qn("w:pPr"))
     if pPr is not None:
@@ -93,6 +108,11 @@ def render_template(
         return _render_synthesized(fingerprint, rewritten, tables or {}, edits)
 
     raw = base64.b64decode(fingerprint.template_b64)
+    # Guard: the docxtpl / heading-walk renderers open these bytes as a .docx
+    # (a ZIP package). If a non-OOXML payload slipped through (e.g. a PDF's
+    # bytes), synthesize from the fingerprint rather than crash with BadZipFile.
+    if raw[:4] != b"PK\x03\x04":
+        return _render_synthesized(fingerprint, rewritten, tables or {}, edits)
     if _has_jinja_markers(fingerprint):
         return _render_via_docxtpl(raw, fingerprint, rewritten, tables or {})
     return _render_via_heading_walk(raw, fingerprint, rewritten, tables or {}, edits, field_updates)
@@ -342,7 +362,7 @@ def _replace_body_paragraphs(
     if not paragraphs:
         return
 
-    items = [_classify_md_line(ln) for ln in (new_text or "").split("\n") if ln.strip()]
+    items = [_classify_md_line(ln) for ln in _body_lines(new_text)]
 
     anchor = paragraphs[0]
     try:
@@ -458,7 +478,7 @@ def _insert_section(doc, anchor_el, title: str, level: int, text: str, numbering
             pass
     created.append(heading._p)
 
-    items = [_classify_md_line(ln) for ln in (text or "").split("\n") if ln.strip()]
+    items = [_classify_md_line(ln) for ln in _body_lines(text)]
     group_ids = _group_ids(items, group_base)
     for i, (kind, lvl, body) in enumerate(items):
         bp = doc.add_paragraph()
@@ -505,9 +525,7 @@ def _render_synthesized(
 
     def _body_elements(text: str) -> list[ContentElement]:
         out: list[ContentElement] = []
-        for raw in (text or "").split("\n"):
-            if not raw.strip():
-                continue
+        for raw in _body_lines(text):
             kind, level, body = _classify_md_line(raw)
             if kind in ("bullet", "numbered"):
                 out.append(ContentElement(

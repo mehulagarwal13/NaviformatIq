@@ -18,6 +18,9 @@ class ChatSession(UUIDPKMixin, TimestampMixin, Base):
     )
     title: Mapped[str] = mapped_column(String(255), default="Chat")
     subject_document_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, default=None)
+    # Bind a session to a compliance run + guideline for grounded Q&A.
+    subject_run_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, default=None)
+    guideline_id: Mapped[Optional[uuid.UUID]] = mapped_column(Uuid, default=None)
 
     project = relationship("Project", back_populates="chat_sessions")
     messages = relationship(
