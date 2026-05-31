@@ -24,11 +24,14 @@ from app.schemas.api import (
     ComplianceRequest,
     RegenerateRequest,
     ResumeRequest,
+    RevisionSuggestion,
     RunDetail,
     RunStarted,
     StyleInterpretRequest,
     StyleInterpretResponse,
     StyleRequest,
+    SuggestionsResponse,
+    SuggestRequest,
 )
 
 router = APIRouter(prefix="/api/v1", tags=["Flows"])
@@ -96,6 +99,58 @@ async def start_regenerate(
     }
     background.add_task(execute_run, str(run.id), "regenerate", state)
     return RunStarted(run_id=run.id, status="pending")
+
+
+@router.post(
+    "/projects/{project_id}/flows/regenerate/suggest",
+    response_model=SuggestionsResponse,
+)
+async def suggest_regenerate(
+    project_id: uuid.UUID,
+    body: SuggestRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    """Smart, domain-aware change suggestions for the new version (pre-run).
+
+    Substantive, content-level ideas (add a point, expand or add a section)
+    grounded in the document and its prior versions — never grammar/spelling.
+    Best-effort: returns an empty list when the LLM is unavailable.
+    """
+    if not await db.get(Project, project_id):
+        raise NotFoundError("project not found")
+    draft_uri, draft_name, _ = await resolve_artifact_uri(
+        db, artifact_id=body.draft_artifact_id, document_id=body.draft_document_id
+    )
+    context: list[tuple[str, str]] = []
+    for cid in body.context_document_ids:
+        try:
+            c_uri, c_name, _ = await resolve_artifact_uri(db, document_id=cid)
+        except NotFoundError:
+            continue
+        if c_uri != draft_uri:  # never feed the base doc back as its own context
+            context.append((c_name, c_uri))
+
+    def _work() -> list[dict]:
+        from app.agents.nodes.common import load_bytes
+        from app.services.generation.doc_profile import build_profile_and_updates
+        from app.services.generation.suggestions import suggest_revision_changes
+        from app.services.orchestration.pipeline_steps import structure_draft
+
+        draft = structure_draft(load_bytes(draft_uri), draft_name)
+        profile = build_profile_and_updates(draft, version_bump="none", use_llm=False)
+        doc_type = (profile.get("profile") or {}).get("doc_type") or "document"
+        priors: list[tuple[str, object]] = []
+        for label, uri in context[:3]:
+            try:
+                priors.append((label, structure_draft(load_bytes(uri), label)))
+            except Exception:  # noqa: BLE001 — context is best-effort
+                continue
+        return suggest_revision_changes(
+            draft, priors, doc_type=doc_type, domain=body.domain_id or "", max_suggestions=3
+        )
+
+    suggestions = await run_sync(_work)
+    return SuggestionsResponse(suggestions=[RevisionSuggestion(**s) for s in suggestions])
 
 
 @router.post("/projects/{project_id}/flows/style", response_model=RunStarted)

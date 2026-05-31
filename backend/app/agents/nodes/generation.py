@@ -71,11 +71,16 @@ async def _apply_suggestions(
     llm = get_llm()
     system = (
         (f"Document context: {doc_context}\n" if doc_context else "")
-        + "You revise document sections according to the user's instructions. "
+        + "You are a senior domain editor revising sections of this document to carry "
+        "out the user's instructions. Apply each instruction thoroughly and to EVERY "
+        "section it affects — if an instruction implies a change in more than one place, "
+        "update all of them, not just the first. When asked to ADD or EXPAND content, "
+        "write concrete, on-topic material consistent with the document's domain and the "
+        "surrounding sections — never filler, placeholders, or '[TODO]'. Preserve every "
+        "existing fact, number, date and named entity unless the instruction explicitly "
+        "changes it, and never invent citations, statistics, or regulatory references.\n"
         "Return a JSON object mapping slot_id -> revised_text ONLY for sections "
-        "you actually changed. Preserve every existing fact, number and named "
-        "entity unless the instruction explicitly changes it; do not invent "
-        "citations.\n"
+        "you actually changed; omit every section you leave untouched.\n"
         "CRITICAL — preserve the section's STRUCTURE so it re-formats cleanly:\n"
         "• Keep bullet points on their own lines, each starting with '- ' (or "
         "keep an existing '• '); keep numbered steps on their own lines starting "

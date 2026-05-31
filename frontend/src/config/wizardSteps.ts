@@ -16,7 +16,7 @@ export const WORKFLOW_DEFINITIONS: Record<WorkflowType, WorkflowDefinition> = {
     steps: [
       { key: "upload", label: "Upload", hint: "Protocol or filing" },
       { key: "extract", label: "Extract", hint: "Sections and styling" },
-      { key: "review", label: "Review", hint: "Confirm CTD structure" },
+      { key: "review", label: "Revise", hint: "Edit & update content" },
       { key: "generate", label: "Result", hint: "Compare versions" },
       { key: "export", label: "Export", hint: "Submission-ready" },
       { key: "chat", label: "Chat", hint: "Refine with AI" },

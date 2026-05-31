@@ -26,6 +26,8 @@ import type {
   StyleInterpretRequest,
   StyleInterpretResponse,
   StyleRequest,
+  SuggestionsResponse,
+  SuggestRequest,
   UploadRead,
   VersionRead,
 } from "@/types/api";
@@ -193,6 +195,21 @@ export function startStyle(
   body: StyleRequest
 ): Promise<RunStarted> {
   return postJson<RunStarted>(`/projects/${projectId}/flows/style`, body);
+}
+
+/**
+ * Smart, domain-aware change suggestions for the new version (pre-run, Revise
+ * step). Substantive content-level ideas grounded in the document + its prior
+ * versions — never grammar/spelling. Returns an empty list when unavailable.
+ */
+export function getRevisionSuggestions(
+  projectId: string,
+  body: SuggestRequest
+): Promise<SuggestionsResponse> {
+  return postJson<SuggestionsResponse>(
+    `/projects/${projectId}/flows/regenerate/suggest`,
+    body
+  );
 }
 
 /**

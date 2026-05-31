@@ -20,11 +20,17 @@ import {
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { useDocument } from "@/context/DocumentContext";
-import { startRegenerate, resumeRun, ApiError } from "@/lib/api";
+import { startRegenerate, resumeRun, getRevisionSuggestions, ApiError } from "@/lib/api";
 import { useRun } from "@/lib/useRun";
 import { pathForStep } from "@/lib/stepRouting";
 import { sectionChanged } from "@/lib/docBlocks";
-import type { DocProfile, FieldUpdates, ReviewDecisionItem, ReviewDiff } from "@/types/api";
+import type {
+  DocProfile,
+  FieldUpdates,
+  ReviewDecisionItem,
+  ReviewDiff,
+  RevisionSuggestion,
+} from "@/types/api";
 
 /** Per-section reviewer decision for an EXISTING template section. */
 interface Decision {
@@ -51,7 +57,7 @@ interface NewSection {
  */
 export function ReviewPage() {
   const navigate = useNavigate();
-  const { project, source, contextDocs, targetVersion, runId, setRunId, markComplete, setCurrentStep } =
+  const { project, source, contextDocs, targetVersion, domainId, runId, setRunId, markComplete, setCurrentStep } =
     useDocument();
   const { run, events, status } = useRun(runId);
 
@@ -65,12 +71,40 @@ export function ReviewPage() {
   const [decisions, setDecisions] = useState<Record<string, Decision>>({});
   const [editing, setEditing] = useState<string | null>(null);
   const [newSections, setNewSections] = useState<NewSection[]>([]);
+  // AI change suggestions for the new version (pre-run side panel).
+  const [suggItems, setSuggItems] = useState<RevisionSuggestion[]>([]);
+  const [suggLoading, setSuggLoading] = useState(false);
+  const [appliedSugg, setAppliedSugg] = useState<Set<number>>(new Set());
   const startedRef = useRef(false);
+  const suggFetchedRef = useRef(false);
   const newIdRef = useRef(0);
 
   useEffect(() => {
     setCurrentStep("review");
   }, [setCurrentStep]);
+
+  // Fetch smart, substantive change suggestions once, before any run starts.
+  useEffect(() => {
+    if (!project || !source || runId || suggFetchedRef.current) return;
+    suggFetchedRef.current = true;
+    setSuggLoading(true);
+    getRevisionSuggestions(project.id, {
+      draft_document_id: source.documentId,
+      context_document_ids: contextDocs.map((d) => d.documentId),
+      domain_id: domainId,
+    })
+      .then((res) => setSuggItems(res.suggestions ?? []))
+      .catch(() => setSuggItems([]))
+      .finally(() => setSuggLoading(false));
+  }, [project, source, runId, contextDocs, domainId]);
+
+  const applySuggestion = useCallback((idx: number, s: RevisionSuggestion) => {
+    const line = `- ${s.detail.trim()}`;
+    setSuggestions((prev) =>
+      prev.trim() ? `${prev.replace(/\s+$/, "")}\n${line}` : line
+    );
+    setAppliedSugg((prev) => new Set(prev).add(idx));
+  }, []);
 
   const decisionFor = useCallback(
     (d: ReviewDiff): Decision =>
@@ -162,7 +196,7 @@ export function ReviewPage() {
 
   if (!source) {
     return (
-      <WizardLayout activeKey="review" title="Review changes">
+      <WizardLayout activeKey="review" title="Revise document">
         <NeedsSourcePanel />
       </WizardLayout>
     );
@@ -190,16 +224,17 @@ export function ReviewPage() {
   return (
     <WizardLayout
       activeKey="review"
-      title="Review changes"
-      subtitle="Accept, edit (headings & bullets), remove, or add sections. Every change is applied — with formatting — to the new version."
+      title="Revise document"
+      subtitle="Update the document with AI or edit it by hand — every change is applied, with formatting, to the new version."
       primaryAction={primaryAction}
     >
-      {/* Pre-run: collect optional guidance and kick off the flow. */}
+      {/* Pre-run: choose an AI revision or a manual edit, with smart
+          suggestions in a side panel. */}
       {!runId && (
-        <div className="mx-auto max-w-2xl">
-          <div className="nf-card p-6">
-            <header className="mb-4 flex items-center gap-3">
-              <span className="flex h-11 w-11 items-center justify-center rounded-xl bg-brand-50 text-brand-500 ring-1 ring-inset ring-brand-100">
+        <div className="grid items-start gap-6 lg:grid-cols-[minmax(0,1fr)_360px]">
+          <div className="nf-card p-6 lg:p-7">
+            <header className="mb-5 flex items-center gap-3">
+              <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-brand-50 text-brand-500 ring-1 ring-inset ring-brand-100">
                 <MagicWandIcon className="h-6 w-6" />
               </span>
               <div>
@@ -210,93 +245,92 @@ export function ReviewPage() {
                 </p>
               </div>
             </header>
-            <label
-              htmlFor="suggestions"
-              className="mb-1.5 block text-[12px] font-semibold uppercase tracking-wider text-ink-500"
-            >
-              Change requests
-            </label>
-            <textarea
-              id="suggestions"
-              value={suggestions}
-              onChange={(e) => setSuggestions(e.target.value)}
-              rows={4}
-              placeholder="e.g. Add a bullet to the Quality Assurance section about completing expiry checks on schedule, and tighten the executive summary."
-              className="w-full resize-y rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm text-ink-800 placeholder:text-ink-400 focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100"
-            />
 
-            {/* Version + prior-version context summary */}
-            <div className="mt-4 rounded-lg bg-ink-50/60 p-3 ring-1 ring-inset ring-ink-100">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-[12px] font-semibold uppercase tracking-wider text-ink-500">
-                  New version
-                </p>
-                <span className="rounded-full bg-brand-50 px-2.5 py-0.5 text-[12px] font-bold text-brand-700 ring-1 ring-inset ring-brand-100">
-                  {targetVersion != null ? `Version ${targetVersion}` : "Auto-bumped"}
-                </span>
+            {/* Inputs side-by-side on wide screens so the card fills the width. */}
+            <div className="grid items-start gap-5 lg:grid-cols-[1.4fr_1fr]">
+              <div className="flex flex-col">
+                <label
+                  htmlFor="suggestions"
+                  className="mb-1.5 block text-[12px] font-semibold uppercase tracking-wider text-ink-500"
+                >
+                  Change requests{" "}
+                  <span className="font-normal normal-case text-ink-400">· optional</span>
+                </label>
+                <textarea
+                  id="suggestions"
+                  value={suggestions}
+                  onChange={(e) => setSuggestions(e.target.value)}
+                  placeholder="e.g. Add a bullet to the Quality Assurance section about completing expiry checks on schedule, and tighten the executive summary."
+                  className="min-h-[156px] w-full resize-y rounded-lg border border-ink-200 bg-white px-3 py-2 text-sm text-ink-800 placeholder:text-ink-400 focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100"
+                />
               </div>
-              {contextDocs.length > 0 && (
-                <p className="mt-2 text-[11.5px] text-ink-600">
-                  Using {contextDocs.length} earlier version
-                  {contextDocs.length === 1 ? "" : "s"} as context:{" "}
-                  <span className="font-medium text-ink-700">
-                    {contextDocs
-                      .map((d) => (d.versionLabel ? `v${d.versionLabel}` : d.filename))
-                      .join(", ")}
+
+              {/* Version + prior-version context summary */}
+              <div className="rounded-lg bg-ink-50/60 p-4 ring-1 ring-inset ring-ink-100">
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-[12px] font-semibold uppercase tracking-wider text-ink-500">
+                    New version
+                  </p>
+                  <span className="rounded-full bg-brand-50 px-2.5 py-0.5 text-[12px] font-bold text-brand-700 ring-1 ring-inset ring-brand-100">
+                    {targetVersion != null ? `Version ${targetVersion}` : "Auto-bumped"}
                   </span>
-                  .
+                </div>
+                {contextDocs.length > 0 && (
+                  <p className="mt-2.5 text-[11.5px] text-ink-600">
+                    Using {contextDocs.length} earlier version
+                    {contextDocs.length === 1 ? "" : "s"} as context:{" "}
+                    <span className="font-medium text-ink-700">
+                      {contextDocs
+                        .map((d) => (d.versionLabel ? `v${d.versionLabel}` : d.filename))
+                        .join(", ")}
+                    </span>
+                    .
+                  </p>
+                )}
+                <p className="mt-2.5 text-[11.5px] leading-relaxed text-ink-400">
+                  We auto-set the version, refresh the effective date, and add a revision-history
+                  row — so you don't have to.
                 </p>
-              )}
-              <p className="mt-1.5 text-[11.5px] text-ink-400">
-                We auto-set the version, refresh the effective date, and add a revision-history
-                row — so you don't have to.
-              </p>
+              </div>
             </div>
 
             {error && (
-              <p className="mt-3 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</p>
+              <p className="mt-4 rounded-lg bg-rose-50 px-3 py-2 text-sm text-rose-700">{error}</p>
             )}
-            <button
-              type="button"
-              onClick={() => startRun(false)}
-              disabled={startMode !== null}
-              className="nf-btn-primary mt-4 w-full justify-center"
-            >
-              {startMode === "ai" ? (
-                <RefreshIcon className="h-4 w-4 animate-spin" />
-              ) : (
-                <SparklesIcon className="h-4 w-4" />
-              )}
-              {startMode === "ai" ? "Starting…" : "Generate revised draft"}
-            </button>
 
-            {/* Manual path — AI edits are optional. Skip the rewrite and edit
-                the document by hand; version/date/revision still auto-update. */}
-            <div className="my-3 flex items-center gap-3">
-              <span className="h-px flex-1 bg-ink-100" />
-              <span className="text-[11px] font-medium uppercase tracking-wider text-ink-400">
-                or
-              </span>
-              <span className="h-px flex-1 bg-ink-100" />
+            {/* Actions: AI rewrite (primary) or manual edit. */}
+            <div className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-stretch">
+              <button
+                type="button"
+                onClick={() => startRun(false)}
+                disabled={startMode !== null}
+                className="nf-btn-primary w-full justify-center py-3 sm:flex-[2]"
+              >
+                {startMode === "ai" ? "Starting…" : "Generate revised draft"}
+              </button>
+              <button
+                type="button"
+                onClick={() => startRun(true)}
+                disabled={startMode !== null}
+                className="inline-flex w-full items-center justify-center rounded-lg border border-ink-200 bg-white px-4 py-3 text-sm font-semibold text-ink-700 shadow-sm transition-all duration-200 hover:border-brand-300 hover:bg-brand-50 hover:text-brand-700 disabled:cursor-not-allowed disabled:opacity-50 sm:flex-1"
+              >
+                {startMode === "manual" ? "Opening editor…" : "Edit manually"}
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => startRun(true)}
-              disabled={startMode !== null}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-ink-200 bg-white px-4 py-2.5 text-sm font-semibold text-ink-700 shadow-sm transition-all duration-200 hover:border-brand-300 hover:bg-brand-50 hover:text-brand-700 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {startMode === "manual" ? (
-                <RefreshIcon className="h-4 w-4 animate-spin" />
-              ) : (
-                <PencilIcon className="h-4 w-4" />
-              )}
-              {startMode === "manual" ? "Opening editor…" : "Skip AI — edit it myself"}
-            </button>
-            <p className="mt-2 text-center text-[11.5px] text-ink-500">
-              Opens the editor with your content unchanged — we still bump the
-              version, refresh the date, and add a revision-history row for you.
+            <p className="mt-2.5 text-[11.5px] text-ink-400">
+              <span className="font-semibold text-ink-500">Generate revised draft</span> rewrites the
+              content with AI. <span className="font-semibold text-ink-500">Edit manually</span> jumps
+              straight to the editor — either way, the version, date &amp; revision row update
+              automatically.
             </p>
           </div>
+
+          <SuggestionsPanel
+            loading={suggLoading}
+            items={suggItems}
+            applied={appliedSugg}
+            onApply={applySuggestion}
+          />
         </div>
       )}
 
@@ -489,6 +523,99 @@ function Chip({ children, muted }: { children: ReactNode; muted?: boolean }) {
     >
       {children}
     </span>
+  );
+}
+
+/* ── Smart change suggestions (pre-run side panel) ────────────────────── */
+
+function kindLabel(kind: string): string {
+  if (kind === "add_section") return "New section";
+  if (kind === "expand_section") return "Expand";
+  return "Revise";
+}
+
+/**
+ * Subtle side panel of 2-3 AI-suggested, substantive changes for the new
+ * version. Each can be appended to the change-requests box with one click.
+ * Always rendered (loading / empty / list) so the layout stays balanced.
+ */
+function SuggestionsPanel({
+  loading,
+  items,
+  applied,
+  onApply,
+}: {
+  loading: boolean;
+  items: RevisionSuggestion[];
+  applied: Set<number>;
+  onApply: (idx: number, s: RevisionSuggestion) => void;
+}) {
+  return (
+    <aside className="h-fit rounded-2xl border border-ink-100 bg-ink-50/40 p-4 lg:sticky lg:top-4">
+      <header className="mb-3 flex items-center gap-2">
+        <SparklesIcon className="h-4 w-4 text-brand-500" />
+        <h3 className="text-[12px] font-bold uppercase tracking-wider text-ink-600">
+          Suggested changes
+        </h3>
+      </header>
+
+      {loading ? (
+        <div className="space-y-2.5">
+          {[0, 1].map((i) => (
+            <div key={i} className="h-[68px] animate-pulse rounded-lg bg-ink-100/70" />
+          ))}
+        </div>
+      ) : items.length === 0 ? (
+        <p className="text-[12px] leading-relaxed text-ink-400">
+          No suggestions to show — write your own change requests, or edit the
+          document by hand.
+        </p>
+      ) : (
+        <ul className="space-y-2.5">
+          {items.map((s, i) => {
+            const isApplied = applied.has(i);
+            return (
+              <li
+                key={i}
+                className="rounded-lg border border-ink-100 bg-white p-3 shadow-sm"
+              >
+                <p className="text-[12.5px] font-semibold leading-snug text-ink-800">
+                  {s.title}
+                </p>
+                {s.section && (
+                  <p className="mt-0.5 text-[11px] text-ink-400">
+                    {kindLabel(s.kind)} · {s.section}
+                  </p>
+                )}
+                <p className="mt-1 text-[12px] leading-relaxed text-ink-600">{s.detail}</p>
+                <button
+                  type="button"
+                  onClick={() => onApply(i, s)}
+                  disabled={isApplied}
+                  className={`mt-2 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11.5px] font-semibold transition-colors ${
+                    isApplied
+                      ? "cursor-default text-emerald-600"
+                      : "text-brand-600 hover:bg-brand-50"
+                  }`}
+                >
+                  {isApplied ? (
+                    "Added to requests"
+                  ) : (
+                    <>
+                      <PlusCircleIcon className="h-3.5 w-3.5" /> Add to requests
+                    </>
+                  )}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      <p className="mt-3 text-[10.5px] leading-relaxed text-ink-400">
+        AI-generated from this document and its previous versions.
+      </p>
+    </aside>
   );
 }
 

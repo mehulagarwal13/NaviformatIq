@@ -66,7 +66,7 @@ export function GeneratePage() {
               once you submit your review.
             </p>
             <Link to={pathForStep("review")} className="nf-btn-primary">
-              Go to Review
+              Go to Revise
               <ArrowRightIcon className="h-4 w-4" />
             </Link>
           </div>
@@ -118,7 +118,7 @@ export function GeneratePage() {
               render it.
             </p>
             <Link to={pathForStep("review")} className="nf-btn-primary">
-              Go to Review
+              Go to Revise
               <ArrowRightIcon className="h-4 w-4" />
             </Link>
           </div>

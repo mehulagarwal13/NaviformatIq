@@ -269,6 +269,32 @@ export interface RegenerateRequest {
   target_version?: string | null;
 }
 
+/* ── revision suggestions (pre-run, Revise step) ───────────────────────── */
+
+export type SuggestionKind =
+  | "add_section"
+  | "expand_section"
+  | "revise_section";
+
+/** One mature, content-level change suggested for the new version. */
+export interface RevisionSuggestion {
+  title: string;
+  detail: string;
+  /** Existing heading to change, or the proposed new section's heading. */
+  section?: string | null;
+  kind: SuggestionKind | string;
+}
+
+export interface SuggestionsResponse {
+  suggestions: RevisionSuggestion[];
+}
+
+export interface SuggestRequest {
+  draft_document_id?: string;
+  context_document_ids?: string[];
+  domain_id?: string | null;
+}
+
 /** How the uploaded style template should be interpreted. */
 export type StyleSourceMode = "auto" | "guideline" | "example";
 

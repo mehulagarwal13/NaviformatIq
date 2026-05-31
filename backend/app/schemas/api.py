@@ -117,6 +117,28 @@ class RegenerateRequest(BaseModel):
     target_version: Optional[str] = None
 
 
+class SuggestRequest(BaseModel):
+    """Ask for smart, substantive change suggestions for the new version."""
+    draft_artifact_id: Optional[uuid.UUID] = None
+    draft_document_id: Optional[uuid.UUID] = None
+    # Earlier uploaded versions — context on how the document evolved.
+    context_document_ids: list[uuid.UUID] = Field(default_factory=list)
+    domain_id: Optional[str] = None
+
+
+class RevisionSuggestion(BaseModel):
+    """One mature, content-level change the author could make for the revision."""
+    title: str
+    detail: str
+    # Existing heading to change, or the proposed new section's heading.
+    section: Optional[str] = None
+    kind: str = "revise_section"  # add_section | expand_section | revise_section
+
+
+class SuggestionsResponse(BaseModel):
+    suggestions: list[RevisionSuggestion] = Field(default_factory=list)
+
+
 class StyleRequest(BaseModel):
     content_artifact_id: Optional[uuid.UUID] = None
     content_document_id: Optional[uuid.UUID] = None
