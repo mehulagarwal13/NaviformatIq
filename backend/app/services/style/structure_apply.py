@@ -90,7 +90,7 @@ class _NumberingManager:
 
     @property
     def _indent_in(self) -> float:
-        return (self.spec.lists.bullet_indent_in if self.spec else None) or 0.25
+        return (self.spec.lists.bullet_indent_in if self.spec else None) or 0.5
 
     @property
     def _hang_in(self) -> float:
@@ -333,7 +333,7 @@ def _apply_list_item(doc, p, role, group_id: int, numbering: _NumberingManager, 
     level = max(0, min(role.level, 8))
     ok = numbering.attach(p, role.list_kind, level, group_id)
     pf = p.paragraph_format
-    base = spec.lists.bullet_indent_in or 0.25
+    base = spec.lists.bullet_indent_in or 0.5
     hang = spec.lists.bullet_hanging_in or 0.25
     pf.left_indent = Inches(base + level * 0.25)
     pf.first_line_indent = Inches(-hang)

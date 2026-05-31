@@ -171,8 +171,16 @@ export function isContentBlock(b: Block): boolean {
  * as "AI revised" while nothing was highlighted.
  */
 export function sectionChanged(original: string, proposed: string): boolean {
-  const a = parseBlocks(original ?? "");
-  const b = parseBlocks(proposed ?? "");
+  // Strip [TODO] placeholder lines (not the entire text) so they don't inflate
+  // or deflate the change count — only real content differences should count.
+  const stripTodo = (t: string) =>
+    t
+      .split("\n")
+      .filter((ln) => !ln.trim().startsWith("[TODO]"))
+      .join("\n")
+      .trim();
+  const a = parseBlocks(stripTodo(original ?? ""));
+  const b = parseBlocks(stripTodo(proposed ?? ""));
   const { aToB, bToA } = alignBlocks(a, b);
 
   // A content block was added (present in proposed, no counterpart in original).

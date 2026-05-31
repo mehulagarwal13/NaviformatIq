@@ -396,7 +396,7 @@ class DocumentApplier:
         # per-group thanks to the block above.
         if not style_name:
             pf = para.paragraph_format
-            pf.left_indent = Inches(0.25 + level * 0.5)
+            pf.left_indent = Inches(0.5 + level * 0.25)
             pf.first_line_indent = Inches(-0.25)
 
             if list_type == ListType.BULLET:

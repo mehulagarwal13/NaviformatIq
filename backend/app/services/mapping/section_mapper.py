@@ -146,6 +146,7 @@ def _try_llm_mapping(slots, sections) -> Optional[SectionMapping]:
 # ---------------------------------------------------------------------------
 
 _TOKEN_RE = re.compile(r"[a-zA-Z]{3,}")
+_LEADING_SECTION_NO_RE = re.compile(r"^\s*(\d+(?:\.\d+)*)[\.\)]?\s+")
 
 _STOPWORDS = {
     "the", "and", "for", "with", "that", "this", "from", "into", "are",
@@ -180,6 +181,18 @@ def _tokens(text: str) -> list[str]:
     return [_stem(t) for t in raw if t not in _STOPWORDS]
 
 
+def _heading_key(text: str | None) -> str:
+    """Normalize a heading for exact matching before semantic fallback."""
+    text = re.sub(r"\s+", " ", text or "").strip().lower()
+    text = re.sub(r"[\u2010-\u2015-]+", "-", text)
+    return text
+
+
+def _section_number(text: str | None) -> str | None:
+    m = _LEADING_SECTION_NO_RE.match(text or "")
+    return m.group(1) if m else None
+
+
 def _tfidf_vectors(corpus: list[list[str]]) -> tuple[list[dict[str, float]], dict[str, float]]:
     df: Counter = Counter()
     for doc in corpus:
@@ -207,6 +220,32 @@ def _cosine(a: dict[str, float], b: dict[str, float]) -> float:
 
 def _heuristic_match(slot, sections, exclude: Optional[set[int]] = None) -> Mapping:
     exclude = exclude or set()
+    slot_key = _heading_key(slot.title)
+    slot_number = _section_number(slot.title)
+    for section in sections:
+        if section.index in exclude:
+            continue
+        if _heading_key(section.heading) == slot_key:
+            return Mapping(
+                slot_id=slot.slot_id,
+                draft_section_idx=section.index,
+                confidence=1.0,
+                action=MappingAction.REWRITE,
+                rationale="Exact normalized heading match.",
+            )
+    if slot_number:
+        for section in sections:
+            if section.index in exclude:
+                continue
+            if _section_number(section.heading) == slot_number:
+                return Mapping(
+                    slot_id=slot.slot_id,
+                    draft_section_idx=section.index,
+                    confidence=0.95,
+                    action=MappingAction.REWRITE,
+                    rationale="Matching numbered section prefix.",
+                )
+
     slot_tokens = _tokens(slot.title) + [_stem(k.lower()) for k in slot.expected_keywords]
     if not sections or not slot_tokens:
         return Mapping(
@@ -237,6 +276,12 @@ def _heuristic_match(slot, sections, exclude: Optional[set[int]] = None) -> Mapp
         for i in range(len(sims))
         if sections[i].index not in exclude
     ]
+    if slot_number and any(_section_number(s.heading) for s in sections):
+        numbered_eligible = [
+            (i, sim) for i, sim in eligible if _section_number(sections[i].heading)
+        ]
+        if numbered_eligible:
+            eligible = numbered_eligible
     if not eligible:
         return Mapping(
             slot_id=slot.slot_id,

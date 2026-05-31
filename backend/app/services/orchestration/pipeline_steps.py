@@ -104,6 +104,20 @@ def _structure_plain_text(text: str, filename: str) -> DraftStructure:
 # Rewrite stage
 # ---------------------------------------------------------------------------
 
+def _is_parent_heading(slot_index: int, slots: list) -> bool:
+    """Return True if this heading is a container for child subsections.
+
+    A heading at level N is a "parent" if the very next slot in the hierarchy
+    is at a deeper level (N+1, N+2, …).  Parent headings like
+    "3. Responsibilities" or "4. Procedure" are structural groupings whose
+    body is intentionally empty in the original — they should NOT be
+    RAG-filled with a TODO placeholder.
+    """
+    if slot_index + 1 >= len(slots):
+        return False
+    return slots[slot_index + 1].level > slots[slot_index].level
+
+
 def build_rewritten_bodies(
     fingerprint: TemplateFingerprint,
     draft: DraftStructure,
@@ -117,8 +131,9 @@ def build_rewritten_bodies(
 
     sections_by_idx = {s.index: s for s in draft.sections}
     mapping_by_slot = {m.slot_id: m for m in mapping.mappings}
+    slots = fingerprint.heading_hierarchy
 
-    for slot in fingerprint.heading_hierarchy:
+    for i, slot in enumerate(slots):
         m: Optional[Mapping] = mapping_by_slot.get(slot.slot_id)
         if not m:
             rewritten[slot.slot_id] = ""
@@ -141,9 +156,16 @@ def build_rewritten_bodies(
                 [f"draft#section-{section.index}"] if section else []
             )
         elif m.action == MappingAction.RAG:
-            text, srcs = rag_fill(slot, domain)
-            rewritten[slot.slot_id] = text
-            sources[slot.slot_id] = srcs
+            # Parent/container headings (e.g. "3. Responsibilities") that have
+            # child subsections should stay empty rather than getting a TODO
+            # placeholder — their body is intentionally blank in the original.
+            if _is_parent_heading(i, slots):
+                rewritten[slot.slot_id] = ""
+                sources[slot.slot_id] = []
+            else:
+                text, srcs = rag_fill(slot, domain)
+                rewritten[slot.slot_id] = text
+                sources[slot.slot_id] = srcs
         else:  # FLAG
             rewritten[slot.slot_id] = ""
             sources[slot.slot_id] = []
@@ -208,6 +230,8 @@ def build_diff(
     sources: dict[str, list[str]],
 ) -> list[ReviewDiff]:
     """One ReviewDiff per template slot."""
+    from app.services.formatting.text_safe import strip_todo_placeholders
+
     sections_by_idx = {s.index: s for s in draft.sections}
     mapping_by_slot = {m.slot_id: m for m in mapping.mappings}
     out: list[ReviewDiff] = []
@@ -221,6 +245,10 @@ def build_diff(
                 original = sec.text
                 tables_md = _section_tables_md(sec)
         proposed = rewritten.get(slot.slot_id, "")
+        # Strip [TODO] placeholder lines from proposed text so they never reach
+        # the diff view or get appended alongside table content.  The compliance
+        # check reads from the raw ``rewritten`` dict and still sees the TODO.
+        proposed = strip_todo_placeholders(proposed)
         # Append any tables (as markdown) so the preview/edit shows them. The
         # real table is carried over verbatim at render time, so it appears in
         # both the original and the proposed view.

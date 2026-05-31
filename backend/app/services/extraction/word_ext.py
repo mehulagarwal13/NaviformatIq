@@ -279,7 +279,8 @@ class WordExtractor:
         self._para_styles: dict[str, ParagraphStyle] = {}
         self._table_styles: dict[str, TableStyle] = {}
         self._cell_styles: dict[str, CellStyle] = {}
-
+        self._num_to_abstract: dict[str, str] = {}
+        self._numbering_levels: dict[tuple[str, int], dict[str, str]] = {}
 
 
     # ------------------------------------------------------------------
@@ -311,6 +312,7 @@ class WordExtractor:
         else:
             raise ValueError("Provide either file_path or file_stream")
 
+        self._load_numbering_lookup(doc)
 
         # ---- Page style from first section ----
         page_style = self._extract_page_style(doc)
@@ -349,6 +351,42 @@ class WordExtractor:
         )
 
         return content, styling
+
+    def _load_numbering_lookup(self, doc: Document) -> None:
+        """Cache numbering.xml so list extraction can distinguish bullets from
+        decimal lists even when every paragraph uses the generic List Paragraph
+        style."""
+        self._num_to_abstract = {}
+        self._numbering_levels = {}
+        try:
+            numbering = doc.part.numbering_part.element
+        except Exception:
+            return
+        if numbering is None:
+            return
+
+        for num in numbering.findall(qn("w:num")):
+            num_id = num.get(qn("w:numId"))
+            abs_ref = num.find(qn("w:abstractNumId"))
+            abs_id = abs_ref.get(qn("w:val")) if abs_ref is not None else None
+            if num_id and abs_id:
+                self._num_to_abstract[num_id] = abs_id
+
+        for abstract in numbering.findall(qn("w:abstractNum")):
+            abs_id = abstract.get(qn("w:abstractNumId"))
+            if not abs_id:
+                continue
+            for lvl in abstract.findall(qn("w:lvl")):
+                try:
+                    ilvl = int(lvl.get(qn("w:ilvl"), "0"))
+                except ValueError:
+                    ilvl = 0
+                fmt_el = lvl.find(qn("w:numFmt"))
+                txt_el = lvl.find(qn("w:lvlText"))
+                self._numbering_levels[(abs_id, ilvl)] = {
+                    "fmt": fmt_el.get(qn("w:val")) if fmt_el is not None else "",
+                    "text": txt_el.get(qn("w:val")) if txt_el is not None else "",
+                }
 
     # ------------------------------------------------------------------
     # Page style
@@ -604,9 +642,11 @@ class WordExtractor:
         However, the *heuristic* branch below (no ``numPr``) must avoid
         classifying numbered section headings ("1. TITLE") as list items.
         """
-        # Check XML for numbering properties
-        pPr = para._element.find(qn("w:pPr"))
-        numPr = pPr.find(qn("w:numPr")) if pPr is not None else None
+        # Check XML for numbering properties, first on the paragraph and then
+        # on its paragraph style. Many Word files use the generic "List
+        # Paragraph" style for both bullets and numbered steps, so style-name
+        # heuristics alone are not reliable.
+        numPr = self._paragraph_num_pr(para)
         if numPr is None:
             # Heuristic: check if text starts with bullet characters
             text = para.text.strip()
@@ -641,11 +681,11 @@ class WordExtractor:
                     }
             return None
 
-        # Extract level
-        ilvl_elem = numPr.find(qn("w:ilvl"))
-        level = 0
-        if ilvl_elem is not None:
-            level = int(ilvl_elem.get(qn("w:val"), "0"))
+        level = self._num_pr_level(numPr)
+        num_id = self._num_pr_num_id(numPr)
+        resolved = self._resolve_numbering(num_id, level)
+        if resolved:
+            return resolved
 
         # Determine bullet vs numbered from style name heuristic
         style_name = (para.style.name if para.style else "").lower()
@@ -661,6 +701,58 @@ class WordExtractor:
                 "level": level,
                 "number_format": "decimal",
             }
+
+    def _paragraph_num_pr(self, para: Paragraph):
+        pPr = para._element.find(qn("w:pPr"))
+        numPr = pPr.find(qn("w:numPr")) if pPr is not None else None
+        if numPr is not None:
+            return numPr
+        try:
+            style_el = para.style.element if para.style is not None else None
+        except Exception:
+            style_el = None
+        if style_el is None:
+            return None
+        style_pPr = style_el.find(qn("w:pPr"))
+        return style_pPr.find(qn("w:numPr")) if style_pPr is not None else None
+
+    @staticmethod
+    def _num_pr_level(numPr) -> int:
+        ilvl_elem = numPr.find(qn("w:ilvl"))
+        if ilvl_elem is None:
+            return 0
+        try:
+            return int(ilvl_elem.get(qn("w:val"), "0"))
+        except ValueError:
+            return 0
+
+    @staticmethod
+    def _num_pr_num_id(numPr) -> Optional[str]:
+        num_id_el = numPr.find(qn("w:numId"))
+        return num_id_el.get(qn("w:val")) if num_id_el is not None else None
+
+    def _resolve_numbering(self, num_id: Optional[str], level: int) -> Optional[dict]:
+        if not num_id:
+            return None
+        abs_id = self._num_to_abstract.get(str(num_id))
+        if not abs_id:
+            return None
+        lvl = self._numbering_levels.get((abs_id, level)) or self._numbering_levels.get((abs_id, 0))
+        if not lvl:
+            return None
+        fmt = (lvl.get("fmt") or "").lower()
+        if fmt == "bullet":
+            glyph = (lvl.get("text") or "•").strip() or "•"
+            return {
+                "list_type": ListType.BULLET,
+                "level": level,
+                "bullet_char": glyph[:2],
+            }
+        return {
+            "list_type": ListType.NUMBERED,
+            "level": level,
+            "number_format": fmt or "decimal",
+        }
 
     # ------------------------------------------------------------------
     # Run extraction
@@ -1256,7 +1348,28 @@ def _derive_heading_slots(doc, extractor: "WordExtractor") -> list[HeadingSlot]:
             # Marker before any heading → stash for the next one
             next_marker = marker
 
-    return slots
+    return _drop_preface_heading_slots(slots)
+
+
+def _drop_preface_heading_slots(slots: list[HeadingSlot]) -> list[HeadingSlot]:
+    """Remove title/subtitle masthead slots before the first numbered section.
+
+    The heuristic heading detector intentionally recognizes bold title blocks,
+    but Flow 1 should not treat those as editable body sections. If a document
+    has numbered sections, the opening unnumbered title/subtitle area is
+    masthead content and must be preserved in place. Jinja-marked templates are
+    left untouched because the user explicitly marked those slots.
+    """
+    first_numbered = None
+    for idx, slot in enumerate(slots):
+        if re.match(r"^\s*\d+(?:\.\d+)*[\.\)]?\s+\S", slot.title or ""):
+            first_numbered = idx
+            break
+    if not first_numbered:
+        return slots
+    if any(s.placeholder_marker for s in slots[:first_numbered]):
+        return slots
+    return slots[first_numbered:]
 
 
 def _extract_table_schemas(doc) -> list[TableSchema]:
@@ -1376,15 +1489,42 @@ def structure_word_draft(
 
     sections: list[DraftSection] = []
     current = DraftSection(index=0, heading=None, level=0, text="")
+    list_counters: dict[int, int] = {}
+    last_list_kind: Optional[ListType] = None
 
     def _flush():
         if current.heading or current.text.strip() or current.tables:
             sections.append(current)
 
+    def _reset_list_state():
+        nonlocal last_list_kind
+        list_counters.clear()
+        last_list_kind = None
+
+    def _append_text(line: str):
+        current.text = (current.text + "\n" + line).strip() if current.text else line
+
+    def _list_marker(el: ContentElement) -> str:
+        nonlocal last_list_kind
+        level = max(0, min(el.list_level or 0, 8))
+        indent = "  " * level
+        if el.list_type == ListType.NUMBERED:
+            if last_list_kind != ListType.NUMBERED:
+                list_counters.clear()
+            list_counters[level] = list_counters.get(level, 0) + 1
+            for k in list(list_counters):
+                if k > level:
+                    del list_counters[k]
+            last_list_kind = ListType.NUMBERED
+            return f"{indent}{list_counters[level]}."
+        last_list_kind = ListType.BULLET
+        return f"{indent}-"
+
     for el in content.elements:
         if el.type == ElementType.HEADING:
             _flush()
-            heading_text = " ".join((r.text or "") for r in (el.content or []))
+            _reset_list_state()
+            heading_text = "".join((r.text or "") for r in (el.content or []))
             current = DraftSection(
                 index=len(sections),
                 heading=heading_text.strip(),
@@ -1392,24 +1532,27 @@ def structure_word_draft(
                 text="",
             )
         elif el.type == ElementType.PARAGRAPH:
-            text = " ".join((r.text or "") for r in (el.content or []))
+            text = "".join((r.text or "") for r in (el.content or []))
             if text:
-                current.text = (current.text + "\n" + text).strip() if current.text else text
+                _append_text(text)
+            _reset_list_state()
         elif el.type == ElementType.LIST_ITEM:
-            text = " ".join((r.text or "") for r in (el.content or []))
+            text = "".join((r.text or "") for r in (el.content or []))
             if text:
-                current.text = (current.text + "\n• " + text).strip() if current.text else f"• {text}"
+                _append_text(f"{_list_marker(el)} {text}")
         elif el.type == ElementType.TABLE and el.rows:
+            _reset_list_state()
             grid: list[list[str]] = []
             for row in el.rows:
                 grid.append(
                     [
-                        " ".join((r.text or "") for r in (cell.content or []))
+                        "".join((r.text or "") for r in (cell.content or []))
                         for cell in row.cells
                     ]
                 )
             current.tables.append(grid)
         elif el.type == ElementType.IMAGE and el.data_base64:
+            _reset_list_state()
             current.images_b64.append(el.data_base64)
 
     _flush()

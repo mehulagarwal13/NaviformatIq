@@ -103,7 +103,20 @@ export function SectionDiffView({
     return blockText(arr[cp]);
   };
 
-  if (!text || text.trim() === "") {
+  // A block is a [TODO] placeholder if it's a paragraph starting with "[TODO]".
+  const isTodoBlock = (b: Block) =>
+    b.kind === "paragraph" && b.text.startsWith("[TODO]");
+
+  // Check if the section has any visible content after excluding empty and
+  // TODO-placeholder blocks — show "(empty section)" only when nothing remains.
+  const hasVisibleContent =
+    !!text &&
+    text.trim() !== "" &&
+    blocks.some(
+      (b) => b.kind !== "empty" && !isTodoBlock(b) && blockText(b).trim() !== ""
+    );
+
+  if (!hasVisibleContent) {
     return (
       <div className={showTitle ? "px-6 py-4" : "py-1"}>
         {showTitle && (
@@ -127,18 +140,20 @@ export function SectionDiffView({
         </div>
       )}
 
-      {/* Formatted content */}
+      {/* Formatted content — skip [TODO] placeholder blocks */}
       <div className="space-y-1.5 leading-relaxed" style={SERIF}>
-        {blocks.map((block, i) => (
-          <BlockView
-            key={i}
-            block={block}
-            self={blockText(block)}
-            counterpart={counterpartText(i)}
-            mode={mode}
-            showHighlights={showHighlights}
-          />
-        ))}
+        {blocks.map((block, i) =>
+          isTodoBlock(block) ? null : (
+            <BlockView
+              key={i}
+              block={block}
+              self={blockText(block)}
+              counterpart={counterpartText(i)}
+              mode={mode}
+              showHighlights={showHighlights}
+            />
+          )
+        )}
       </div>
     </div>
   );

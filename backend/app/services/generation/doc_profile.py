@@ -46,6 +46,9 @@ _EFFDATE_RE = re.compile(
 _DOCNUM_RE = re.compile(r"\b([A-Z][A-Z0-9]*(?:-\s?[A-Z0-9]+){1,4})\b")
 _PREPARED_BY_RE = re.compile(r"(?:prepared|authored|written|created)\s*by\s*[:.\-]?\s*([^\n|]{2,40})", re.I)
 _LABEL_WORDS = re.compile(r"reviewed|approved|prepared|department|\bby\b", re.I)
+_LEADING_LIST_MARKER_RE = re.compile(
+    r"^\s*(?:[-*+•◦▪‣·●○]|\(?\s*(?:\d{1,3}|[a-zA-Z]|[ivxlcdmIVXLCDM]+)\s*[.)\]])\s+"
+)
 
 _DATE_FORMATS = (
     "%d-%b-%Y", "%d %b %Y", "%d-%B-%Y", "%d %B %Y", "%B %d, %Y", "%b %d, %Y",
@@ -118,6 +121,21 @@ def _bump_version(version: str, kind: str) -> str:
     return ".".join(str(n) for n in nums)
 
 
+def _version_gt(a: str, b: str) -> bool:
+    """True if dotted version ``a`` is numerically greater than ``b``.
+
+    Compares component-wise so 1.10 > 1.9 and 10 > 9.0. Used to decide whether
+    an app-level ``target_version`` (the upload counter) should override the
+    document's own masthead version — it only should when it actually advances.
+    """
+    pa = [int(x) for x in re.findall(r"\d+", a or "")]
+    pb = [int(x) for x in re.findall(r"\d+", b or "")]
+    n = max(len(pa), len(pb))
+    pa += [0] * (n - len(pa))
+    pb += [0] * (n - len(pb))
+    return pa > pb
+
+
 def _reformat_today(date_str: str, today: datetime) -> str:
     """Render ``today`` in the same format as the detected ``date_str``."""
     for fmt in _DATE_FORMATS:
@@ -161,6 +179,17 @@ def _revision_row(columns: list[str], *, new_version: str, today_str: str,
         else:
             row.append("")
     return row
+
+
+def _clean_change_summary(change_summary: str) -> str:
+    """Convert reviewer instructions into prose suitable for a revision table."""
+    lines = []
+    for line in (change_summary or "").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        lines.append(_LEADING_LIST_MARKER_RE.sub("", s).strip())
+    return "; ".join(l for l in lines if l).strip()
 
 
 # ---------------------------------------------------------------------------
@@ -285,22 +314,33 @@ def build_profile_and_updates(
     replacements: list[dict] = []
     notes: list[str] = []
 
-    # Decide the new version: an explicit target wins (e.g. max uploaded + 1);
-    # otherwise bump the detected masthead version per ``version_bump``.
+    # Decide the new version. Default: bump the document's OWN masthead version
+    # (the version readers see, e.g. 2.1 → 2.2). The app-level ``target_version``
+    # (the upload counter, "max uploaded + 1") only overrides when it genuinely
+    # ADVANCES the masthead version — otherwise we'd downgrade a "2.1" document
+    # to "2" just because it happens to be the second upload.
     target = (target_version or "").strip()
-    new_version = None
-    if target:
+    bumped = (
+        _bump_version(version, version_bump)
+        if version and version_bump in ("minor", "major")
+        else None
+    )
+    if target and (not version or _version_gt(target, version)):
         new_version = target
-    elif version and version_bump in ("minor", "major"):
-        new_version = _bump_version(version, version_bump)
+    else:
+        new_version = bumped or (target or None)
 
     # Rewrite the version string in the masthead only when we detected one and
-    # are actually changing it.
+    # are actually changing it. ``kind``/``old``/``new`` let the renderer apply a
+    # robust, whitespace-tolerant replacement; ``find``/``replace`` drive the UI.
     if new_version and version and version_ctx and new_version != version:
         replacements.append({
             "label": "Version",
             "find": version_ctx,
             "replace": version_ctx.replace(version, new_version),
+            "kind": "version",
+            "old": version,
+            "new": new_version,
         })
 
     new_date = None
@@ -311,12 +351,15 @@ def build_profile_and_updates(
                 "label": "Effective date",
                 "find": eff_ctx,
                 "replace": eff_ctx.replace(eff_date, new_date),
+                "kind": "date",
+                "old": eff_date,
+                "new": new_date,
             })
 
     rev_header = _find_revision_header(all_tables)
     revision = None
     if rev_header and (new_version or version):
-        summary = (change_summary or "").strip() or "Reviewed regeneration; content updated."
+        summary = _clean_change_summary(change_summary) or "Reviewed regeneration; content updated."
         revision = {
             "header": rev_header,
             "row": _revision_row(

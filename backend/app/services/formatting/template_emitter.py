@@ -90,12 +90,14 @@ def render_template(
       - ``removed``      : [slot_id, …]                   (drop heading + body)
       - ``new_sections`` : [{after_slot_id, title, level, text}, …]  (insert)
     """
-    from app.services.formatting.text_safe import normalize_list_markers, xml_safe
+    from app.services.formatting.text_safe import normalize_list_markers, strip_todo_placeholders, xml_safe
 
-    # Scrub XML-illegal control characters (Word soft breaks, stray LLM bytes)
-    # and normalise odd bullet markers BEFORE the text touches the document —
-    # otherwise a single bad byte crashes the whole render or flattens a list.
-    rewritten = {k: xml_safe(normalize_list_markers(v)) for k, v in (rewritten or {}).items()}
+    # Scrub XML-illegal control characters (Word soft breaks, stray LLM bytes),
+    # normalise odd bullet markers, and strip any [TODO] placeholders that the
+    # RAG filler left behind BEFORE the text touches the document — otherwise a
+    # single bad byte crashes the whole render or flattens a list, and leftover
+    # TODOs leak into the final export.
+    rewritten = {k: xml_safe(normalize_list_markers(strip_todo_placeholders(v))) for k, v in (rewritten or {}).items()}
     if tables:
         tables = {
             k: [[xml_safe(c) for c in row] for row in grid]
@@ -272,8 +274,51 @@ def _set_paragraph_text(p: Paragraph, text: str) -> None:
         p.add_run(text)
 
 
+# A version number immediately preceded by a version/revision keyword. Used to
+# bump the masthead version robustly, regardless of the exact spacing/punctuation
+# between the keyword and the number in the live document.
+_VER_TOKEN_RE = re.compile(
+    r"(?i)\b((?:version|revision|ver|rev)\.?\s*[:.\-]?\s*)(\d+(?:\.\d+){0,2})\b"
+)
+
+
+def _apply_one_replacement(text: str, r: dict) -> str:
+    """Apply a single field replacement to ``text``.
+
+    Version/date replacements carry structured ``kind``/``old``/``new`` so we can
+    match them tolerantly: extracted masthead text (where the find-strings were
+    derived) often differs from the live document in whitespace/punctuation, so a
+    literal ``find in text`` misses. Falls back to the literal find/replace for
+    any legacy replacement that lacks the structured fields.
+    """
+    kind, old, new = r.get("kind"), r.get("old"), r.get("new")
+    if kind == "version" and old and new:
+        return _VER_TOKEN_RE.sub(
+            lambda m: (m.group(1) + new) if m.group(2) == old else m.group(0), text
+        )
+    if kind == "date" and old and new:
+        if old in text:
+            return text.replace(old, new)
+        # Tolerant fallback: the day/month/year tokens are specific enough to be
+        # safe, but the separators may differ (01-Jun-2025 vs 01 Jun 2025).
+        toks = [t for t in re.split(r"[-/.\s]+", old) if t]
+        if len(toks) >= 2:
+            pat = re.compile(r"[-/.\s]+".join(re.escape(t) for t in toks))
+            return pat.sub(lambda _m: new, text)
+        return text
+    find, rep = r.get("find"), r.get("replace")
+    if find and rep is not None and find in text:
+        return text.replace(find, rep)
+    return text
+
+
 def _apply_field_updates(doc, field_updates: Optional[dict]) -> None:
-    """Apply version/date find-replacements and append a revision-history row."""
+    """Apply version/date replacements and append a revision-history row.
+
+    Scans the body, all tables, and every header/footer (mastheads with the
+    Version/Effective-Date line frequently live in the running header), so the
+    auto-updates land wherever the fields actually are.
+    """
     if not field_updates:
         return
     from app.services.formatting.text_safe import xml_safe
@@ -285,22 +330,55 @@ def _apply_field_updates(doc, field_updates: Optional[dict]) -> None:
             txt = p.text or ""
             new = txt
             for r in reps:
-                find, rep = r.get("find"), r.get("replace")
-                if find and rep is not None and find in new:
-                    new = new.replace(find, rep)
+                new = _apply_one_replacement(new, r)
             if new != txt:
                 _set_paragraph_text(p, xml_safe(new))
 
-    if reps:
-        _apply_to(doc.paragraphs)
-        for t in doc.tables:
+    def _scan_tables(tables) -> None:
+        for t in tables:
+            if _is_revision_history_table(t):
+                continue
             for row in t.rows:
                 for cell in row.cells:
                     _apply_to(cell.paragraphs)
 
+    if reps:
+        _apply_to(doc.paragraphs)
+        _scan_tables(doc.tables)
+        for section in doc.sections:
+            for hf in (
+                section.header,
+                section.first_page_header,
+                section.even_page_header,
+                section.footer,
+                section.first_page_footer,
+                section.even_page_footer,
+            ):
+                if hf is None:
+                    continue
+                try:
+                    _apply_to(hf.paragraphs)
+                    _scan_tables(hf.tables)
+                except Exception:  # noqa: BLE001 — header/footer access is best-effort
+                    continue
+
     rev = field_updates.get("revision")
     if rev and rev.get("row"):
         _append_revision_row(doc, rev.get("row"))
+
+
+def _is_revision_history_table(table) -> bool:
+    if not getattr(table, "rows", None):
+        return False
+    try:
+        header = " ".join((c.text or "").strip().lower() for c in table.rows[0].cells)
+    except Exception:
+        return False
+    return (
+        "version" in header
+        and "date" in header
+        and any(k in header for k in ("change", "summary", "description", "author"))
+    )
 
 
 def _append_revision_row(doc, row: list[str]) -> None:
@@ -312,34 +390,56 @@ def _append_revision_row(doc, row: list[str]) -> None:
     for t in doc.tables:
         if not t.rows:
             continue
-        header = " ".join((c.text or "").strip().lower() for c in t.rows[0].cells)
-        if "version" in header and "date" in header and any(
-            k in header for k in ("change", "summary", "description", "author")
-        ):
+        if _is_revision_history_table(t):
             target = t
             break
     if target is None:
         return
     try:
-        new_cells = target.add_row().cells
-        # Mirror the font/size of the last existing data row's first cell.
-        ref_run = None
-        if len(target.rows) >= 3:
-            for para in target.rows[-2].cells[0].paragraphs:
-                if para.runs:
-                    ref_run = para.runs[0]
-                    break
+        ref_row = _revision_row_to_clone(target)
+        new_tr = deepcopy(ref_row._tr)
+        target.rows[-1]._tr.addnext(new_tr)
+        new_cells = target.rows[-1].cells
         for i in range(min(len(new_cells), len(row))):
-            new_cells[i].text = xml_safe(str(row[i]))
-            if ref_run is not None:
-                for para in new_cells[i].paragraphs:
-                    for run in para.runs:
-                        if ref_run.font.name:
-                            run.font.name = ref_run.font.name
-                        if ref_run.font.size:
-                            run.font.size = ref_run.font.size
+            _set_cell_text_preserving_style(new_cells[i], xml_safe(str(row[i])))
     except Exception:
         pass
+
+
+def _cell_shading_fill(cell) -> Optional[str]:
+    tc_pr = cell._tc.find(qn("w:tcPr"))
+    if tc_pr is None:
+        return None
+    shd = tc_pr.find(qn("w:shd"))
+    return shd.get(qn("w:fill")) if shd is not None else None
+
+
+def _revision_row_to_clone(table):
+    """Pick a data row whose formatting should be reused for the appended row.
+
+    If the last two body rows alternate shading, clone the second-last body row
+    so the new row continues the visible striping. Otherwise clone the last row.
+    """
+    if len(table.rows) >= 3:
+        last_fill = _cell_shading_fill(table.rows[-1].cells[0])
+        prev_fill = _cell_shading_fill(table.rows[-2].cells[0])
+        if last_fill != prev_fill:
+            return table.rows[-2]
+    return table.rows[-1]
+
+
+def _set_cell_text_preserving_style(cell, text: str) -> None:
+    paragraphs = list(cell.paragraphs)
+    if not paragraphs:
+        p = cell.add_paragraph()
+    else:
+        p = paragraphs[0]
+        for extra in paragraphs[1:]:
+            try:
+                extra._p.getparent().remove(extra._p)
+            except Exception:
+                pass
+    _set_paragraph_text(p, text)
 
 
 def _replace_body_paragraphs(
@@ -411,7 +511,7 @@ def _write_body_line(p, kind, level, text, doc, numbering, group_id, body_style)
         if numbering is not None and numbering.available():
             numbering.attach(p, "bullet" if kind == "bullet" else "numbered", level, group_id or 0)
         pf = p.paragraph_format
-        pf.left_indent = Inches(0.25 + level * 0.25)
+        pf.left_indent = Inches(0.5 + level * 0.25)
         pf.first_line_indent = Inches(-0.25)
     elif body_style is not None:
         try:
