@@ -48,17 +48,17 @@ type Triage = "open" | "resolved" | "ignored";
 const DIMENSIONS: ComplianceDimension[] = ["content", "structure", "formatting", "style", "tone"];
 
 // Full literal class strings — Tailwind JIT cannot see interpolated names.
-const STATUS_STYLE: Record<FindingStatus, { label: string; badge: string; dot: string }> = {
-  compliant: { label: "Compliant", badge: "bg-emerald-100 text-emerald-700", dot: "bg-emerald-500" },
-  partial: { label: "Partial", badge: "bg-amber-100 text-amber-700", dot: "bg-amber-500" },
-  non_compliant: { label: "Gap", badge: "bg-rose-100 text-rose-700", dot: "bg-rose-500" },
-  not_applicable: { label: "N/A", badge: "bg-ink-100 text-ink-500", dot: "bg-ink-300" },
+const STATUS_STYLE: Record<FindingStatus, { label: string; badge: string; dot: string; dotRing: string }> = {
+  compliant:     { label: "Compliant",  badge: "bg-emerald-50 text-emerald-700 ring-emerald-200/60", dot: "bg-emerald-500", dotRing: "ring-emerald-200" },
+  partial:       { label: "Partial",    badge: "bg-amber-50 text-amber-700 ring-amber-200/60",       dot: "bg-amber-500",   dotRing: "ring-amber-200"   },
+  non_compliant: { label: "Gap",        badge: "bg-rose-50 text-rose-700 ring-rose-200/60",          dot: "bg-rose-500",    dotRing: "ring-rose-200"    },
+  not_applicable:{ label: "N/A",        badge: "bg-slate-50 text-slate-500 ring-slate-200/60",       dot: "bg-slate-300",   dotRing: "ring-slate-200"   },
 };
 const SEVERITY_STYLE: Record<FindingSeverity, { label: string; badge: string }> = {
-  critical: { label: "Critical", badge: "bg-rose-100 text-rose-700" },
-  major: { label: "Major", badge: "bg-orange-100 text-orange-700" },
-  minor: { label: "Minor", badge: "bg-amber-100 text-amber-700" },
-  info: { label: "Info", badge: "bg-blue-100 text-blue-700" },
+  critical: { label: "Critical", badge: "bg-rose-50 text-rose-700 ring-rose-200/60" },
+  major:    { label: "Major",    badge: "bg-orange-50 text-orange-700 ring-orange-200/60" },
+  minor:    { label: "Minor",    badge: "bg-amber-50 text-amber-700 ring-amber-200/60" },
+  info:     { label: "Info",     badge: "bg-blue-50 text-blue-700 ring-blue-200/60" },
 };
 const SEV_RANK: Record<FindingSeverity, number> = { critical: 0, major: 1, minor: 2, info: 3 };
 
@@ -422,37 +422,66 @@ function Dashboard({
     [result.findings, triage]
   );
 
+  const checkedCount = result.findings.filter(
+    (f) => (triage[f.id] ?? "open") !== "open"
+  ).length;
+
   return (
-    <div className="space-y-6">
-      {/* top band */}
-      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-        <section className="nf-card p-5 lg:col-span-4">
-          <header className="mb-3 flex items-center justify-between">
+    <div className="space-y-5">
+      {/* ── top summary band ── */}
+      <div className="grid grid-cols-1 gap-4 lg:grid-cols-12 lg:items-stretch">
+
+        {/* Score card */}
+        <section className="nf-card overflow-hidden lg:col-span-4 flex flex-col">
+          <div className="border-b border-ink-100 px-5 py-3.5 flex items-center justify-between shrink-0">
             <div className="flex items-center gap-2">
               <ClipboardListIcon className="h-4 w-4 text-brand-500" />
               <h2 className="text-sm font-bold text-ink-800">Compliance score</h2>
             </div>
-            <span className="rounded-full bg-ink-50 px-2 py-0.5 text-[11px] font-semibold text-ink-600 ring-1 ring-inset ring-ink-100">
+            <span className="rounded-full bg-brand-50 px-2.5 py-0.5 text-[11px] font-semibold text-brand-700 ring-1 ring-inset ring-brand-200/60">
               {guidelineCode}
             </span>
-          </header>
-          <ScoreGauge
-            value={result.overall_score}
-            caption={(result.status_label ?? "").toUpperCase() || undefined}
-          />
-          {result.summary && <p className="mt-4 text-[12.5px] leading-relaxed text-ink-600">{result.summary}</p>}
+          </div>
+          {/* gauge — never scrolls */}
+          <div className="px-5 pt-5 shrink-0">
+            <ScoreGauge
+              value={result.overall_score}
+              caption={(result.status_label ?? "").toUpperCase() || undefined}
+            />
+          </div>
+          {/* summary — scrolls if long */}
+          {result.summary && (
+            <div className="flex-1 overflow-y-auto px-5 pb-5 pt-4">
+              <div className="border-t border-ink-100 pt-4">
+                <p className="text-[12.5px] leading-relaxed text-ink-500">
+                  {result.summary}
+                </p>
+              </div>
+            </div>
+          )}
+          {!result.summary && <div className="flex-1" />}
         </section>
 
-        <section className="nf-card p-5 lg:col-span-4">
-          <h2 className="mb-3 text-sm font-bold text-ink-800">Scores by dimension</h2>
-          <DimensionBars data={result.per_dimension} />
-          <h2 className="mb-2 mt-5 text-sm font-bold text-ink-800">Open issues by severity</h2>
-          <SeverityBar counts={result.severity_counts} />
+        {/* Dimension + severity card */}
+        <section className="nf-card overflow-hidden lg:col-span-4 flex flex-col">
+          <div className="border-b border-ink-100 px-5 py-3.5 shrink-0">
+            <h2 className="text-sm font-bold text-ink-800">Scores by dimension</h2>
+          </div>
+          <div className="flex-1 overflow-y-auto px-5 py-5 space-y-5">
+            <DimensionBars data={result.per_dimension} />
+            <div>
+              <h3 className="mb-3 text-[11px] font-semibold uppercase tracking-wider text-ink-400">Open issues by severity</h3>
+              <SeverityBar counts={result.severity_counts} />
+            </div>
+          </div>
         </section>
 
-        <section className="nf-card p-5 lg:col-span-4">
-          <h2 className="mb-3 text-sm font-bold text-ink-800">Compliance by section</h2>
-          <div className="max-h-72 overflow-y-auto pr-1">
+        {/* Section compliance card */}
+        <section className="nf-card overflow-hidden lg:col-span-4 flex flex-col">
+          <div className="border-b border-ink-100 px-5 py-3.5 shrink-0">
+            <h2 className="text-sm font-bold text-ink-800">Compliance by section</h2>
+          </div>
+          <div className="flex-1 overflow-y-auto px-5 py-4">
             <SectionBars
               data={result.per_section}
               onSelect={(s) => setSectionFocus((prev) => (prev === s ? null : s))}
@@ -461,14 +490,18 @@ function Dashboard({
         </section>
       </div>
 
-      {/* findings */}
-      <section className="nf-card p-5">
-        <header className="mb-4 flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-sm font-bold text-ink-800">
-            Findings <span className="font-normal text-ink-500">({openIssues} open · {result.findings.length} checked)</span>
-          </h2>
+      {/* ── findings list ── */}
+      <section className="nf-card overflow-hidden">
+        {/* findings header */}
+        <div className="border-b border-ink-100 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-baseline gap-2">
+            <h2 className="text-sm font-bold text-ink-800">Findings</h2>
+            <span className="text-[12px] text-ink-400">
+              {openIssues} open · {result.findings.length} checked
+            </span>
+          </div>
           <div className="flex flex-wrap items-center gap-2">
-            <FilterIcon className="h-4 w-4 text-ink-400" />
+            <FilterIcon className="h-3.5 w-3.5 text-ink-300" />
             <Select value={dimFilter} onChange={setDimFilter} options={["all", ...DIMENSIONS]} />
             <Select value={sevFilter} onChange={setSevFilter} options={["all", "critical", "major", "minor", "info"]} />
             <Select
@@ -480,47 +513,68 @@ function Dashboard({
               <button
                 type="button"
                 onClick={() => setSectionFocus(null)}
-                className="rounded-md bg-brand-50 px-2 py-1 text-[11px] font-semibold text-brand-700 ring-1 ring-inset ring-brand-100"
+                className="inline-flex items-center gap-1 rounded-full bg-brand-50 px-2.5 py-0.5 text-[11px] font-semibold text-brand-700 ring-1 ring-inset ring-brand-200/60 hover:bg-brand-100 transition-colors"
               >
-                Section {sectionFocus} ✕
+                §{sectionFocus}
+                <span aria-hidden className="opacity-60">✕</span>
               </button>
             )}
           </div>
-        </header>
+        </div>
 
-        {filtered.length === 0 ? (
-          <div className="flex flex-col items-center gap-1 rounded-lg bg-emerald-50 px-4 py-10 text-center">
-            <p className="text-sm font-semibold text-emerald-800">No findings match these filters.</p>
-            <p className="text-[12px] text-emerald-700/80">Adjust the filters above to see more.</p>
-          </div>
-        ) : (
-          <div className="space-y-5">
-            {groups.map((g) => (
-              <div key={g.sec}>
-                <div className="mb-2 flex items-center gap-2 border-b border-ink-100 pb-1.5">
-                  <h3 className="text-[13px] font-bold text-ink-700">
-                    Section {g.sec}
-                    {g.title ? <span className="font-normal text-ink-500"> · {g.title}</span> : null}
-                  </h3>
-                  {g.score != null && (
-                    <span className="ml-auto text-[12px] font-bold tabular-nums text-ink-600">{scorePct(g.score)}%</span>
-                  )}
+        {/* findings body */}
+        <div className="px-5 py-4">
+          {filtered.length === 0 ? (
+            <div className="flex flex-col items-center gap-2 rounded-xl bg-emerald-50 px-4 py-10 text-center ring-1 ring-inset ring-emerald-100">
+              <p className="text-sm font-semibold text-emerald-800">No findings match these filters.</p>
+              <p className="text-[12px] text-emerald-600">Adjust the filters above to see more.</p>
+            </div>
+          ) : (
+            <div className="space-y-6">
+              {groups.map((g) => (
+                <div key={g.sec}>
+                  {/* Section header */}
+                  <div className="mb-3 flex items-center gap-3">
+                    <div className="flex items-baseline gap-2 min-w-0">
+                      <span className="text-[11px] font-bold uppercase tracking-widest text-ink-400">
+                        Section {g.sec}
+                      </span>
+                      {g.title && (
+                        <span className="text-[12px] font-semibold text-ink-600 truncate">{g.title}</span>
+                      )}
+                    </div>
+                    <div className="flex-1 h-px bg-ink-100" />
+                    {g.score != null && (
+                      <span
+                        className={`shrink-0 text-[11px] font-bold tabular-nums px-2 py-0.5 rounded-full ${
+                          g.score >= 0.75
+                            ? "bg-emerald-50 text-emerald-700 ring-1 ring-inset ring-emerald-200/60"
+                            : g.score >= 0.5
+                            ? "bg-amber-50 text-amber-700 ring-1 ring-inset ring-amber-200/60"
+                            : "bg-rose-50 text-rose-700 ring-1 ring-inset ring-rose-200/60"
+                        }`}
+                      >
+                        {scorePct(g.score)}%
+                      </span>
+                    )}
+                  </div>
+
+                  <ul className="space-y-2">
+                    {g.findings.map((f) => (
+                      <FindingCard
+                        key={f.id}
+                        f={f}
+                        triage={triage[f.id] ?? "open"}
+                        onTriage={(s) => setTriage((p) => ({ ...p, [f.id]: s }))}
+                        onAsk={() => onAsk(f)}
+                      />
+                    ))}
+                  </ul>
                 </div>
-                <ul className="space-y-2">
-                  {g.findings.map((f) => (
-                    <FindingCard
-                      key={f.id}
-                      f={f}
-                      triage={triage[f.id] ?? "open"}
-                      onTriage={(s) => setTriage((p) => ({ ...p, [f.id]: s }))}
-                      onAsk={() => onAsk(f)}
-                    />
-                  ))}
-                </ul>
-              </div>
-            ))}
-          </div>
-        )}
+              ))}
+            </div>
+          )}
+        </div>
       </section>
     </div>
   );
@@ -539,7 +593,7 @@ function Select<T extends string>({
     <select
       value={value}
       onChange={(e) => onChange(e.target.value as T)}
-      className="rounded-md border border-ink-200 bg-white px-2 py-1 text-[12px] font-medium capitalize text-ink-700 focus:border-brand-400 focus:outline-none"
+      className="rounded-lg border border-ink-200 bg-white px-2.5 py-1.5 text-[12px] font-medium capitalize text-ink-700 shadow-sm focus:border-brand-400 focus:outline-none focus:ring-2 focus:ring-brand-100 transition-shadow"
     >
       {options.map((o) => (
         <option key={o} value={o}>
@@ -566,31 +620,48 @@ function FindingCard({
   const sev = SEVERITY_STYLE[f.severity];
   const resolved = triage !== "open";
   const hasDetail = f.evidence || f.citation?.quote || f.rationale || f.suggested_fix;
+
   return (
-    <li className={`rounded-lg border ${resolved ? "border-ink-100 bg-ink-50/40 opacity-70" : "border-ink-100 bg-white"}`}>
-      <div className="flex items-start gap-3 px-3 py-2.5">
-        <span className={`mt-0.5 h-2 w-2 shrink-0 rounded-full ${st.dot}`} aria-hidden />
+    <li
+      className={`rounded-xl border transition-all duration-150 ${
+        resolved
+          ? "border-ink-100 bg-ink-50/50 opacity-60"
+          : "border-ink-100 bg-white shadow-sm hover:border-ink-200 hover:shadow"
+      }`}
+    >
+      {/* main row */}
+      <div className="flex items-start gap-3 px-4 py-3">
+        <span
+          className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ring-2 ring-offset-1 ${st.dot} ${st.dotRing}`}
+          aria-hidden
+        />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-1.5">
-            <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${st.badge}`}>
+            <span
+              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ring-1 ring-inset ${st.badge}`}
+            >
               {st.label}
             </span>
-            <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${sev.badge}`}>
+            <span
+              className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ring-1 ring-inset ${sev.badge}`}
+            >
               {sev.label}
             </span>
-            <span className="rounded-full bg-ink-50 px-2 py-0.5 text-[10px] font-semibold capitalize text-ink-500 ring-1 ring-inset ring-ink-100">
+            <span className="rounded-full bg-slate-50 px-2 py-0.5 text-[10px] font-semibold capitalize text-slate-500 ring-1 ring-inset ring-slate-200/60">
               {f.dimension}
             </span>
           </div>
-          <p className="mt-1 text-[13px] font-semibold text-ink-800">{f.requirement_title}</p>
-          {f.doc_location && <p className="text-[12px] text-ink-500">{f.doc_location}</p>}
+          <p className="mt-1.5 text-[13px] font-semibold text-ink-800 leading-snug">{f.requirement_title}</p>
+          {f.doc_location && (
+            <p className="mt-0.5 text-[11.5px] text-ink-400">{f.doc_location}</p>
+          )}
         </div>
-        <div className="flex shrink-0 items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1 mt-0.5">
           {hasDetail && (
             <button
               type="button"
               onClick={() => setOpen((o) => !o)}
-              className="rounded-md p-1 text-ink-400 hover:bg-ink-100 hover:text-ink-700"
+              className="rounded-md p-1 text-ink-300 hover:bg-ink-100 hover:text-ink-600 transition-colors"
               aria-label={open ? "Collapse" : "Expand"}
             >
               {open ? <ChevronDownIcon className="h-4 w-4" /> : <ChevronRightIcon className="h-4 w-4" />}
@@ -599,48 +670,55 @@ function FindingCard({
         </div>
       </div>
 
+      {/* expanded detail */}
       {open && hasDetail && (
-        <div className="space-y-2.5 border-t border-ink-100 px-3 py-3 pl-8">
+        <div className="space-y-3 border-t border-ink-100 px-4 pb-4 pt-3 pl-9">
           {f.evidence && (
             <div>
-              <p className="text-[11px] font-bold uppercase tracking-wider text-ink-400">Evidence in your document</p>
-              <p className="mt-0.5 text-[12.5px] italic text-ink-600">“{f.evidence}”</p>
+              <p className="text-[10.5px] font-bold uppercase tracking-wider text-ink-400 mb-1">Evidence in document</p>
+              <p className="text-[12.5px] italic text-ink-600 leading-relaxed">"{f.evidence}"</p>
             </div>
           )}
-          {f.rationale && <p className="text-[12.5px] text-ink-600">{f.rationale}</p>}
+          {f.rationale && (
+            <p className="text-[12.5px] text-ink-600 leading-relaxed">{f.rationale}</p>
+          )}
           {f.citation?.quote && (
-            <div className="rounded-md border-l-2 border-brand-300 bg-ink-50 px-3 py-2">
-              <p className="text-[11px] font-bold text-brand-700">
+            <div className="rounded-lg border-l-2 border-brand-400 bg-brand-50/50 px-4 py-2.5">
+              <p className="text-[10.5px] font-bold uppercase tracking-wider text-brand-600 mb-1">
                 {f.citation.guideline_section ? `Guideline §${f.citation.guideline_section}` : "Guideline"}
               </p>
-              <p className="mt-0.5 text-[12.5px] text-ink-700">{f.citation.quote}</p>
+              <p className="text-[12.5px] text-ink-700 leading-relaxed">{f.citation.quote}</p>
             </div>
           )}
           {f.suggested_fix && (
-            <div className="rounded-md bg-emerald-50 px-3 py-2">
-              <p className="text-[11px] font-bold uppercase tracking-wider text-emerald-700">Suggested fix</p>
-              <p className="mt-0.5 text-[12.5px] text-emerald-900">{f.suggested_fix}</p>
+            <div className="rounded-lg bg-emerald-50 px-4 py-2.5 ring-1 ring-inset ring-emerald-100">
+              <p className="text-[10.5px] font-bold uppercase tracking-wider text-emerald-600 mb-1">Suggested fix</p>
+              <p className="text-[12.5px] text-emerald-900 leading-relaxed">{f.suggested_fix}</p>
             </div>
           )}
         </div>
       )}
 
-      <div className="flex items-center justify-between gap-2 border-t border-ink-100 px-3 py-2">
+      {/* action bar */}
+      <div className="flex items-center justify-between gap-2 border-t border-ink-100 bg-ink-50/40 px-4 py-2 rounded-b-xl">
         <button
           type="button"
           onClick={onAsk}
-          className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-brand-600 hover:text-brand-700"
+          className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-brand-600 hover:text-brand-700 transition-colors"
         >
-          <MessageSquareIcon className="h-3.5 w-3.5" /> Ask about this
+          <MessageSquareIcon className="h-3.5 w-3.5" />
+          Ask about this
         </button>
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5">
           {(["resolved", "ignored"] as Triage[]).map((s) => (
             <button
               key={s}
               type="button"
               onClick={() => onTriage(triage === s ? "open" : s)}
-              className={`rounded-md px-2 py-1 text-[11px] font-semibold transition-colors ${
-                triage === s ? "bg-brand-500 text-white" : "bg-ink-100 text-ink-600 hover:bg-ink-200"
+              className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-all duration-150 ${
+                triage === s
+                  ? "bg-brand-500 text-white shadow-sm"
+                  : "bg-white text-ink-500 ring-1 ring-inset ring-ink-200 hover:ring-ink-300 hover:text-ink-700"
               }`}
             >
               {s === "resolved" ? "Resolve" : "Ignore"}
