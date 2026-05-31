@@ -373,7 +373,29 @@ class _TextLine:
 
     @property
     def text(self) -> str:
-        return "".join(s.text for s in self.spans)
+        # Spans are already ordered left-to-right. Join them, but re-insert a
+        # space wherever two spans are visually separated yet neither carries a
+        # space character at the seam — PDFs often encode the gap at a font
+        # boundary (e.g. italic emphasis) via glyph positioning instead of a
+        # real space, which otherwise glues words together ("is"+"inherent" →
+        # "isinherent"). A clear horizontal gap relative to the font size is the
+        # tell; contiguous or overlapping spans (mid-word splits) get no space.
+        parts: list[str] = []
+        prev: Optional[_TextSpan] = None
+        for s in self.spans:
+            if not s.text:
+                continue
+            if (
+                prev is not None
+                and parts
+                and not parts[-1][-1:].isspace()
+                and not s.text[:1].isspace()
+                and (s.x0 - prev.bbox[2]) > 0.25 * min(prev.font_size, s.font_size)
+            ):
+                parts.append(" ")
+            parts.append(s.text)
+            prev = s
+        return "".join(parts)
 
     @property
     def max_font_size(self) -> float:
@@ -1218,6 +1240,53 @@ class PDFExtractor:
 # Convenience function
 # ---------------------------------------------------------------------------
 
+# Below this many extractable characters per page we suspect the embedded text
+# layer is unusable; combined with an abundance of vector glyph-paths it signals
+# text that was flattened to outlines (curves) and can only be recovered by OCR.
+_OUTLINE_TEXT_CHARS_PER_PAGE = 350
+_OUTLINE_MIN_DRAWINGS = 200
+
+
+def _text_layer_is_unreliable(pdf_bytes: bytes) -> bool:
+    """True when a PDF's body text cannot be read by text extraction.
+
+    Two failure modes surface here and both require OCR:
+
+    * **scanned / image-only** pages — almost no extractable text at all;
+    * **text flattened to vector outlines** (curves) — a handful of stray real
+      spans (italic emphasis, code chips) still extract while the body is drawn
+      as thousands of vector fill-paths, roughly one per glyph. To text
+      extraction this looks like a near-empty page with a little garbled text,
+      which is exactly what produced the broken "structure" users saw.
+
+    We sample the first few pages: with plenty of real text we trust the text
+    layer (and skip the costlier drawings probe); otherwise a page full of
+    vector paths that dwarfs the character count is treated as outline text.
+    """
+    try:
+        doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    except Exception:
+        return False
+    try:
+        pages = len(doc) or 1
+        sample = min(pages, 8)
+        total_chars = sum(len(doc[i].get_text().strip()) for i in range(sample))
+        if total_chars / sample >= _OUTLINE_TEXT_CHARS_PER_PAGE:
+            return False  # healthy text layer — trust it, skip the drawings probe
+        total_drawings = 0
+        for i in range(sample):
+            try:
+                total_drawings += len(doc[i].get_drawings())
+            except Exception:
+                pass
+        return (
+            total_drawings >= _OUTLINE_MIN_DRAWINGS
+            and total_drawings > max(total_chars, 1) * 2
+        )
+    finally:
+        doc.close()
+
+
 def extract_pdf_document(
     file_path: Optional[str] = None,
     file_stream: Optional[io.BytesIO] = None,
@@ -1227,27 +1296,40 @@ def extract_pdf_document(
     """
     Extract content and styling from a PDF document.
 
-    When ``use_ocr`` is None (default), text-extraction is attempted first
-    and the call falls back to Azure Document Intelligence (or local
-    Tesseract OCR) automatically when the PDF appears to be scanned/image-only.
+    When ``use_ocr`` is None (default), text-extraction is attempted first and
+    the call falls back to Azure Document Intelligence (or local Tesseract OCR)
+    automatically when the PDF appears to be scanned/image-only *or* when its
+    text has been flattened to vector outlines (see ``_text_layer_is_unreliable``).
 
     Returns:
         (DocumentContent, DocumentStyling)
     """
+    # Read the source once so we can extract, probe the text layer, and OCR
+    # without re-opening the file or disturbing a stream's read position.
+    if file_path:
+        with open(file_path, "rb") as _fh:
+            pdf_bytes = _fh.read()
+        filename = filename or os.path.basename(file_path)
+    elif file_stream is not None:
+        file_stream.seek(0)
+        pdf_bytes = file_stream.read()
+        file_stream.seek(0)
+    else:
+        raise ValueError("Provide either file_path or file_stream")
+
     if use_ocr is True:
-        return _extract_via_ocr(
-            file_path=file_path, file_stream=file_stream, filename=filename
-        )
+        return _extract_via_ocr(file_stream=io.BytesIO(pdf_bytes), filename=filename)
 
     extractor = PDFExtractor()
     content, styling = extractor.extract(
-        file_path=file_path, file_stream=file_stream, filename=filename
+        file_stream=io.BytesIO(pdf_bytes), filename=filename
     )
 
     if use_ocr is False:
         return content, styling
 
-    # Auto: if extracted text is too sparse, retry through OCR.
+    # Auto: route to OCR when the embedded text is unusable — either too sparse
+    # (scanned/image-only) or drawn as vector outlines rather than real text.
     from app.core.config import settings as _settings
 
     page_count = content.metadata.page_count or 1
@@ -1257,13 +1339,15 @@ def extract_pdf_document(
         if el.type and el.content
     )
     avg_chars = total_text / max(page_count, 1)
-    if avg_chars >= _settings.ocr_char_threshold:
+    needs_ocr = (
+        avg_chars < _settings.ocr_char_threshold
+        or _text_layer_is_unreliable(pdf_bytes)
+    )
+    if not needs_ocr:
         return content, styling
 
     try:
-        return _extract_via_ocr(
-            file_path=file_path, file_stream=file_stream, filename=filename
-        )
+        return _extract_via_ocr(file_stream=io.BytesIO(pdf_bytes), filename=filename)
     except Exception:
         # OCR not available — return whatever text extraction managed to find.
         return content, styling

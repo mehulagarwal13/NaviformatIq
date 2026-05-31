@@ -151,6 +151,39 @@ def build_rewritten_bodies(
     return rewritten, sources
 
 
+def build_original_bodies(
+    fingerprint: TemplateFingerprint,
+    draft: DraftStructure,
+    mapping: SectionMapping,
+) -> tuple[dict[str, str], dict[str, list[str]]]:
+    """Carry every slot's ORIGINAL draft text through verbatim — no AI rewrite.
+
+    Used by the manual-edit path (``skip_ai_rewrite``): the reviewer wants to
+    edit the document by hand, so each section's existing text becomes its
+    "proposed" body and the diff reads as unchanged. Mirrors ``build_diff``'s
+    original-text computation so the two stay in lockstep (every section shows
+    as "Unchanged" on the review screen). Field updates (version/date/revision)
+    are still applied at render time — only the body rewrite is skipped.
+    """
+    rewritten: dict[str, str] = {}
+    sources: dict[str, list[str]] = {}
+
+    sections_by_idx = {s.index: s for s in draft.sections}
+    mapping_by_slot = {m.slot_id: m for m in mapping.mappings}
+
+    for slot in fingerprint.heading_hierarchy:
+        m: Optional[Mapping] = mapping_by_slot.get(slot.slot_id)
+        sec = (
+            sections_by_idx.get(m.draft_section_idx)
+            if m and m.draft_section_idx is not None
+            else None
+        )
+        rewritten[slot.slot_id] = sec.text if sec else ""
+        sources[slot.slot_id] = [f"draft#section-{sec.index}"] if sec else []
+
+    return rewritten, sources
+
+
 # ---------------------------------------------------------------------------
 # Diff
 # ---------------------------------------------------------------------------

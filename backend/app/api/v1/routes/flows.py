@@ -87,6 +87,7 @@ async def start_regenerate(
         "template_file_uri": tpl_uri, "draft_file_uri": draft_uri,
         "domain_id": body.domain_id, "output_format": body.output_format,
         "user_suggestions": body.user_suggestions,
+        "skip_ai_rewrite": body.skip_ai_rewrite,
         "version_bump": body.version_bump,
         "target_version": body.target_version,
         "context_file_uris": context_uris,

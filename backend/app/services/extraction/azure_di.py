@@ -14,6 +14,7 @@ available, raises a clear error so the caller can surface it to the user.
 from __future__ import annotations
 
 import io
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -25,6 +26,7 @@ from app.schemas.document_model import (
     DocumentMetadata,
     DocumentStyling,
     ElementType,
+    ListType,
     PageStyle,
     ParagraphStyle,
     StyleMetadata,
@@ -32,6 +34,12 @@ from app.schemas.document_model import (
     TableRow,
     TextRun,
 )
+
+# A leading list marker on an OCR'd paragraph. Azure DI renders bullets as a
+# middle dot ("·"); we also accept the usual glyphs and single-level "1." / "a)"
+# numbering so list items don't all collapse into flat paragraphs.
+_OCR_BULLET_RE = re.compile(r"^\s*([•◦▪▸‣●○►▻◆◇■□★☆⬥·∙*])\s+(.+)$", re.S)
+_OCR_NUMBER_RE = re.compile(r"^\s*(?:\d+|[A-Za-z]|[ivxIVX]+)[.)]\s+(.+)$", re.S)
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +106,33 @@ def layout_to_content(
                     type=ElementType.HEADING,
                     level=role_to_level[p.role],
                     content=[TextRun(text=text)],
+                )
+            )
+            continue
+
+        # Reclassify bullet / numbered paragraphs as list items, moving the
+        # marker into bullet_char / number_format so a re-render doesn't double
+        # it (matching how the DOCX and digital-PDF extractors store lists).
+        m_bullet = _OCR_BULLET_RE.match(text)
+        m_number = _OCR_NUMBER_RE.match(text) if not m_bullet else None
+        if m_bullet:
+            elements.append(
+                ContentElement(
+                    type=ElementType.LIST_ITEM,
+                    content=[TextRun(text=m_bullet.group(2).strip())],
+                    list_type=ListType.BULLET,
+                    list_level=0,
+                    bullet_char=m_bullet.group(1),
+                )
+            )
+        elif m_number:
+            elements.append(
+                ContentElement(
+                    type=ElementType.LIST_ITEM,
+                    content=[TextRun(text=m_number.group(1).strip())],
+                    list_type=ListType.NUMBERED,
+                    list_level=0,
+                    number_format="decimal",
                 )
             )
         else:

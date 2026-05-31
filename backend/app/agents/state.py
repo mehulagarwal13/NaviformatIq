@@ -72,6 +72,7 @@ class DocuMorphState(TypedDict, total=False):
     style_source_mode: str          # F2: auto | guideline | example
     style_interpretation: dict | None  # F2: what the style source was detected as + applied
     user_suggestions: str | None    # F1 free-text change requests
+    skip_ai_rewrite: bool           # F1: skip AI body rewrite (manual-edit path)
     version_bump: str               # F1: minor | major | none (fallback)
     target_version: str | None      # F1: explicit new version (max uploaded + 1)
     context_file_uris: list[str] | None    # F1: prior versions, context-only

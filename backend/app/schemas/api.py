@@ -102,6 +102,10 @@ class RegenerateRequest(BaseModel):
     user_suggestions: Optional[str] = None
     domain_id: Optional[str] = None
     output_format: str = "docx"
+    # Skip the AI body rewrite entirely (and the suggestion pass): carry every
+    # section through unchanged so the user edits it by hand on the review
+    # screen. The version/date/revision-row auto-updates still run.
+    skip_ai_rewrite: bool = False
     # How to auto-bump the version on this new generation: minor | major | none.
     # Used only as a fallback when ``target_version`` is not supplied.
     version_bump: str = "minor"

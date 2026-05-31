@@ -143,7 +143,7 @@ def _extract(uri: str):
 
 
 async def _load_or_extract(
-    db: AsyncSession, document_id: uuid.UUID, version: int
+    db: AsyncSession, document_id: uuid.UUID, version: int, *, force: bool = False
 ) -> tuple[dict, dict]:
     """Return ``(content_json, styling_json)`` for a version, extracting only if
     needed.
@@ -153,20 +153,24 @@ async def _load_or_extract(
     endpoints never parse the same file more than once: the first request fills
     the cache and every other request (or the other half of the pair) is a pure
     cache hit.
+
+    ``force`` bypasses the cache and re-extracts from the stored artifact,
+    overwriting both payloads — used by "Rerun Extraction" so a stale result
+    (e.g. from before an extractor improvement) can be replaced.
     """
     ver = await _version_artifact(db, document_id, version)
     content_data = ver.content_json
     styling_data = ver.styling_json
-    if content_data and styling_data:
+    if content_data and styling_data and not force:
         return content_data, styling_data
     if not ver.artifact_id:
         raise NotFoundError("no artifact for this version")
     art = await db.get(Artifact, ver.artifact_id)
     content, styling = await run_sync(_extract, art.uri)
-    if not content_data:
+    if force or not content_data:
         content_data = content.model_dump(exclude_none=True)
         ver.content_json = content_data
-    if not styling_data:
+    if force or not styling_data:
         styling_data = styling.model_dump(exclude_none=True)
         ver.styling_json = styling_data
     await db.flush()
@@ -191,13 +195,21 @@ async def version_content(
 
 @router.get("/documents/{document_id}/versions/{version}/extract.json")
 async def version_extract(
-    document_id: uuid.UUID, version: int, db: AsyncSession = Depends(get_db)
+    document_id: uuid.UUID,
+    version: int,
+    force: bool = False,
+    db: AsyncSession = Depends(get_db),
 ):
     """Content + styling in ONE response from a single extraction pass.
 
     The Extract page uses this instead of fetching content.json and styling.json
     in parallel — which previously parsed the document twice, concurrently, and
     roughly doubled the wait shown as "Reading document…".
+
+    Pass ``?force=true`` to bypass the cache and re-extract (the "Rerun
+    Extraction" action) — e.g. to pick up extractor improvements.
     """
-    content_data, styling_data = await _load_or_extract(db, document_id, version)
+    content_data, styling_data = await _load_or_extract(
+        db, document_id, version, force=force
+    )
     return JSONResponse({"content": content_data, "styling": styling_data})

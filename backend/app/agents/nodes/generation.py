@@ -118,23 +118,44 @@ async def content_generator_node(state: dict[str, Any]) -> dict[str, Any]:
         TemplateFingerprint,
     )
     from app.services.generation.doc_profile import build_profile_and_updates
-    from app.services.orchestration.pipeline_steps import build_rewritten_bodies
+    from app.services.orchestration.pipeline_steps import (
+        build_original_bodies,
+        build_rewritten_bodies,
+    )
 
     fp = TemplateFingerprint(**state["fingerprint"])
     draft = DraftStructure(**state["draft_structure"])
     mapping = SectionMapping(**state["section_mapping"])
-    domain = await run_sync(load_domain_profile, state.get("domain_id") or "generic")
     suggestions = state.get("user_suggestions")
+    skip_ai = bool(state.get("skip_ai_rewrite"))
 
     # Profile the document (type/tone/summary) and plan the auto field-updates
     # (version bump, date, revision row) so the user need not edit them by hand.
+    # The field-update plan is deterministic (regex over the masthead), so it
+    # runs on both paths; on the manual path we skip the LLM profiling pass too.
     plan = await run_sync(
         build_profile_and_updates,
         draft,
         version_bump=state.get("version_bump", "minor"),
         target_version=state.get("target_version"),
         change_summary=(suggestions or "")[:200],
+        use_llm=not skip_ai,
     )
+
+    # Manual-edit path: carry each section's original text through verbatim so
+    # the reviewer edits it by hand. The AI never touches the body, but the
+    # version/date/revision-row updates above are still applied at render time.
+    if skip_ai:
+        rewritten, sources = await run_sync(build_original_bodies, fp, draft, mapping)
+        return {
+            "rewritten": rewritten,
+            "sources": sources,
+            "doc_profile": plan["profile"],
+            "field_updates": plan["field_updates"],
+            "current_agent": "content_generator",
+        }
+
+    domain = await run_sync(load_domain_profile, state.get("domain_id") or "generic")
     doc_context = plan["context_str"]
 
     # Fold in any prior uploaded versions so the rewrite (and the suggestion

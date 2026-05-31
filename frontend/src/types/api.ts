@@ -258,6 +258,9 @@ export interface RegenerateRequest {
   user_suggestions?: string | null;
   domain_id?: string | null;
   output_format?: string;
+  /** Skip the AI body rewrite: carry sections through unchanged for manual
+   * editing. Version/date/revision-row auto-updates still run. */
+  skip_ai_rewrite?: boolean;
   /** How to auto-bump the version — fallback when target_version is omitted. */
   version_bump?: VersionBump;
   /** Other uploaded versions of the doc, used as context (not rewritten). */

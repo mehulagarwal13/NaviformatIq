@@ -170,10 +170,12 @@ export function getStyling(
  */
 export function getExtract(
   documentId: string,
-  version: number
+  version: number,
+  force = false
 ): Promise<{ content: DocumentContent; styling: DocumentStyling }> {
+  const qs = force ? "?force=true" : "";
   return request<{ content: DocumentContent; styling: DocumentStyling }>(
-    `/documents/${documentId}/versions/${version}/extract.json`
+    `/documents/${documentId}/versions/${version}/extract.json${qs}`
   );
 }
 

@@ -56,7 +56,10 @@ export function ReviewPage() {
   const { run, events, status } = useRun(runId);
 
   const [suggestions, setSuggestions] = useState("");
-  const [starting, setStarting] = useState(false);
+  /** Which kick-off is in flight: AI rewrite, manual (skip-AI), or none. */
+  const [startMode, setStartMode] = useState<"ai" | "manual" | null>(null);
+  /** Sticky for the whole run so the review screen knows it was a manual start. */
+  const [manualMode, setManualMode] = useState(false);
   const [resuming, setResuming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [decisions, setDecisions] = useState<Record<string, Decision>>({});
@@ -78,27 +81,33 @@ export function ReviewPage() {
     setDecisions((prev) => ({ ...prev, [slotId]: { ...base, ...patch } }));
   }, []);
 
-  const startRun = useCallback(async () => {
-    if (!project || !source || startedRef.current) return;
-    startedRef.current = true;
-    setStarting(true);
-    setError(null);
-    try {
-      const { run_id } = await startRegenerate(project.id, {
-        draft_document_id: source.documentId,
-        context_document_ids: contextDocs.map((d) => d.documentId),
-        target_version: targetVersion != null ? String(targetVersion) : null,
-        user_suggestions: suggestions.trim() || null,
-        version_bump: "minor", // fallback when no explicit target_version
-      });
-      setRunId(run_id);
-    } catch (e) {
-      startedRef.current = false;
-      setError(e instanceof ApiError ? e.message : (e as Error).message);
-    } finally {
-      setStarting(false);
-    }
-  }, [project, source, contextDocs, targetVersion, suggestions, setRunId]);
+  const startRun = useCallback(
+    async (skipAi: boolean) => {
+      if (!project || !source || startedRef.current) return;
+      startedRef.current = true;
+      setStartMode(skipAi ? "manual" : "ai");
+      setManualMode(skipAi);
+      setError(null);
+      try {
+        const { run_id } = await startRegenerate(project.id, {
+          draft_document_id: source.documentId,
+          context_document_ids: contextDocs.map((d) => d.documentId),
+          target_version: targetVersion != null ? String(targetVersion) : null,
+          // Manual path: ignore any typed suggestions — the AI stays out of it.
+          user_suggestions: skipAi ? null : suggestions.trim() || null,
+          skip_ai_rewrite: skipAi,
+          version_bump: "minor", // fallback when no explicit target_version
+        });
+        setRunId(run_id);
+      } catch (e) {
+        startedRef.current = false;
+        setError(e instanceof ApiError ? e.message : (e as Error).message);
+      } finally {
+        setStartMode(null);
+      }
+    },
+    [project, source, contextDocs, targetVersion, suggestions, setRunId]
+  );
 
   const submitReview = useCallback(async () => {
     if (!runId || !run) return;
@@ -137,6 +146,7 @@ export function ReviewPage() {
   const restart = () => {
     startedRef.current = false;
     setRunId(null);
+    setManualMode(false);
     setDecisions({});
     setNewSections([]);
     setEditing(null);
@@ -204,7 +214,7 @@ export function ReviewPage() {
               htmlFor="suggestions"
               className="mb-1.5 block text-[12px] font-semibold uppercase tracking-wider text-ink-500"
             >
-              Change requests (optional)
+              Change requests
             </label>
             <textarea
               id="suggestions"
@@ -248,17 +258,44 @@ export function ReviewPage() {
             )}
             <button
               type="button"
-              onClick={startRun}
-              disabled={starting}
+              onClick={() => startRun(false)}
+              disabled={startMode !== null}
               className="nf-btn-primary mt-4 w-full justify-center"
             >
-              {starting ? (
+              {startMode === "ai" ? (
                 <RefreshIcon className="h-4 w-4 animate-spin" />
               ) : (
                 <SparklesIcon className="h-4 w-4" />
               )}
-              {starting ? "Starting…" : "Generate revised draft"}
+              {startMode === "ai" ? "Starting…" : "Generate revised draft"}
             </button>
+
+            {/* Manual path — AI edits are optional. Skip the rewrite and edit
+                the document by hand; version/date/revision still auto-update. */}
+            <div className="my-3 flex items-center gap-3">
+              <span className="h-px flex-1 bg-ink-100" />
+              <span className="text-[11px] font-medium uppercase tracking-wider text-ink-400">
+                or
+              </span>
+              <span className="h-px flex-1 bg-ink-100" />
+            </div>
+            <button
+              type="button"
+              onClick={() => startRun(true)}
+              disabled={startMode !== null}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-lg border border-ink-200 bg-white px-4 py-2.5 text-sm font-semibold text-ink-700 shadow-sm transition-all duration-200 hover:border-brand-300 hover:bg-brand-50 hover:text-brand-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {startMode === "manual" ? (
+                <RefreshIcon className="h-4 w-4 animate-spin" />
+              ) : (
+                <PencilIcon className="h-4 w-4" />
+              )}
+              {startMode === "manual" ? "Opening editor…" : "Skip AI — edit it myself"}
+            </button>
+            <p className="mt-2 text-center text-[11.5px] text-ink-500">
+              Opens the editor with your content unchanged — we still bump the
+              version, refresh the date, and add a revision-history row for you.
+            </p>
           </div>
         </div>
       )}
@@ -303,8 +340,10 @@ export function ReviewPage() {
         <div className="space-y-5">
           <div className="flex flex-col gap-2 rounded-xl bg-brand-50/70 px-4 py-3 text-[13px] text-brand-800 ring-1 ring-inset ring-brand-100 sm:flex-row sm:items-center sm:justify-between">
             <span className="inline-flex items-center gap-2 font-semibold">
-              <SparklesIcon className="h-4 w-4" />
-              {changedCount > 0
+              {manualMode ? <PencilIcon className="h-4 w-4" /> : <SparklesIcon className="h-4 w-4" />}
+              {manualMode
+                ? "Manual edit — your content is unchanged; edit any section, then approve"
+                : changedCount > 0
                 ? `${changedCount} section${changedCount === 1 ? "" : "s"} changed by AI`
                 : "No AI changes — review, edit, and approve to render"}
             </span>

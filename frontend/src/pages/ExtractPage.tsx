@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { WizardLayout } from "@/components/wizard/WizardLayout";
 import {
@@ -55,6 +55,9 @@ export function ExtractPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
+  // When set, the next load forces a fresh extraction (Rerun Extraction)
+  // instead of returning the cached result.
+  const forceNext = useRef(false);
   const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
   const [showJson, setShowJson] = useState(false);
 
@@ -68,7 +71,9 @@ export function ExtractPage() {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    getExtract(source.documentId, source.version)
+    const force = forceNext.current;
+    forceNext.current = false;
+    getExtract(source.documentId, source.version, force)
       .then(({ content: c, styling: s }) => {
         if (cancelled) return;
         setContent(c);
@@ -210,7 +215,10 @@ export function ExtractPage() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setReloadKey((k) => k + 1)}
+            onClick={() => {
+              forceNext.current = true;
+              setReloadKey((k) => k + 1);
+            }}
             className="nf-btn-ghost"
           >
             <DocumentDuplicateIcon className="h-4 w-4" />
