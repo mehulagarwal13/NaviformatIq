@@ -32,7 +32,10 @@ import type {
   VersionRead,
 } from "@/types/api";
 
-const API_BASE = "/api/v1";
+// Base origin for the API. Empty in dev so the Vite proxy handles "/api".
+// In production set VITE_API_BASE to the deployed backend origin
+// (e.g. https://navi-formatiq-api.onrender.com).
+const API_BASE = (import.meta.env.VITE_API_BASE ?? "").replace(/\/$/, "") + "/api/v1";
 
 export class ApiError extends Error {
   status: number;

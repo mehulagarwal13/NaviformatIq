@@ -422,10 +422,6 @@ function Dashboard({
     [result.findings, triage]
   );
 
-  const checkedCount = result.findings.filter(
-    (f) => (triage[f.id] ?? "open") !== "open"
-  ).length;
-
   return (
     <div className="space-y-5">
       {/* ── top summary band ── */}
